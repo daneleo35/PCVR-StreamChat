@@ -1,8 +1,10 @@
-const { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, session, dialog } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShortcut, session, dialog, safeStorage } = require("electron");
+const { settingsChanges, createSerialQueue } = require("./service-lifecycle");
+const { decodeConfig, writeConfig } = require("./credential-store");
+const { createOAuthRenewal } = require("./oauth-renewal");
 const { spawn } = require("child_process");
 const http = require("http");
 const crypto = require("crypto");
-const net = require("net");
 const path = require("path");
 const fs = require("fs");
 const axios = require("axios");
@@ -77,7 +79,6 @@ let openVrLastFrameBytes;
 let openVrTextureMode = false;
 let openVrCaptureBounds;
 let openVrShutdownRequested = false;
-let openVrStartupRefreshPending = true;
 let openVrFrameDebounceTimer;
 let openVrFrameDirty = false;
 let alertOverlayWindow;
@@ -95,16 +96,20 @@ let alertServer;
 let alertWss;
 let alertServerPort;
 let oauthCallbackServer;
+let oauthRenewalTimer;
 const oauthPendingStates = new Map();
 const oauthWindows = new Map();
-let obsSocket;
-let obsRequestId = 0;
-let obsIdentified = false;
-const obsPendingRequests = new Map();
 const moderationWindows = new Map();
 const kickChannelCache = new Map();
 const chatOverlayMessages = [];
-let chatOverlayBootstrapHtml = null;
+const queueSettings = createSerialQueue();
+const { buildOAuthAuthorizeUrl, createPkcePair, exchangeOAuthCode, fetchOAuthProfile } = require("./oauth-client").createOAuthClient({ getOAuthRedirectUri, getOAuthScopes });
+const renewOAuth = createOAuthRenewal({ getAccount: getOAuthAccount, updateAccount: updateOAuthAccount, post: (...args) => axios.post(...args) });
+const { pruneMessages, overlayPayload } = require("./vr-rendering");
+const { getControlProviderLabel, connectControlProvider, disconnectControlProvider, disconnectObs, getControlProviderState, runStreamDeckAction, setProviderScene, toggleProviderAudio } = require("./stream-controls").createStreamControls({ getConfig: () => config, status, cleanError, parseJson });
+const { createTwitchConnector, createYouTubeConnector, createKickConnector } = require("./chat-connectors").createConnectors({
+  tmi, WebSocket, status, message, debugLog, cleanError, refreshGlobalEmoteCaches, buildTwitchMessageParts, shortYouTubeSource, resolveYouTubeTarget, fetchYouTubeLivePage, isExplicitYouTubeVideoSource, fetchYouTubeChat, flattenYouTubeMessage, buildYouTubeMessageParts, getYouTubeBadges, fetchKickChatroomId, parseJson, parseKickMessage, YOUTUBE_RETRY_MS, KICK_RETRY_MS, KICK_PUSHER_KEY
+});
 
 function getAssetPath(name) {
   const basePath = app.isPackaged
@@ -342,8 +347,11 @@ function loadConfig() {
   configPath = path.join(app.getPath("userData"), "config.json");
 
   try {
-    config = normalizeConfig(JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")));
-  } catch {
+    config = normalizeConfig(decodeConfig(JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")), safeStorage));
+    if (config.moderation.twitchOAuthToken === config.oauth.twitch.accessToken) config.moderation.twitchOAuthToken = "";
+    saveConfig();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
     config = getDefaultConfig();
   }
 
@@ -357,12 +365,21 @@ function loadConfig() {
 
 function saveConfig() {
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfig(configPath, config, safeStorage);
+}
+
+function publicConfig() {
+  const result = structuredClone(config);
+  for (const account of Object.values(result.oauth)) {
+    delete account.accessToken;
+    delete account.refreshToken;
+  }
+  return result;
 }
 
 function saveAndBroadcastConfig() {
   saveConfig();
-  emit("config:updated", config);
+  emit("config:updated", publicConfig());
 }
 
 function getOAuthAccount(platform) {
@@ -371,8 +388,13 @@ function getOAuthAccount(platform) {
 
 function updateOAuthAccount(platform, patch) {
   config.oauth = normalizeOAuthConfig(config.oauth);
+  const previous = config.oauth[platform];
   config.oauth[platform] = normalizeOAuthAccount({ ...config.oauth[platform], ...patch });
-  saveAndBroadcastConfig();
+  if (platform === "twitch" && previous.accessToken && config.moderation.twitchOAuthToken === previous.accessToken) {
+    config.moderation.twitchOAuthToken = config.oauth[platform].accessToken;
+  }
+  saveConfig();
+  emit("oauth:updated", publicConfig());
   return config.oauth[platform];
 }
 
@@ -508,6 +530,7 @@ function status(source, state, detail) {
 }
 
 function message(payload) {
+  if (payload.platformMessageId && chatOverlayMessages.some((item) => item.platform === payload.platform && item.channel === payload.channel && item.platformMessageId === payload.platformMessageId)) return;
   const entry = {
     id: `${payload.platform}:${payload.channel}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
     timestamp: new Date().toISOString(),
@@ -519,9 +542,7 @@ function message(payload) {
 
 function rememberChatOverlayMessage(entry) {
   chatOverlayMessages.push(entry);
-  while (chatOverlayMessages.length > (config.maxMessages || MAX_MESSAGES)) {
-    chatOverlayMessages.shift();
-  }
+  pruneMessages(chatOverlayMessages, config.maxMessages || MAX_MESSAGES);
   scheduleOpenVrFrameWrite(90);
 }
 
@@ -533,7 +554,7 @@ function scheduleOpenVrFrameWrite(delayMs = 0) {
   }
 
   if (openVrFrameDebounceTimer) {
-    clearTimeout(openVrFrameDebounceTimer);
+    return;
   }
 
   openVrFrameDebounceTimer = setTimeout(() => {
@@ -611,13 +632,12 @@ async function restartConnectors() {
   }
 
   activeConnectors = [];
+  emit("chat:statuses-reset", {});
   for (const source of [...statusCache.keys()]) {
     if (source.startsWith("Twitch") || source.startsWith("YouTube") || source.startsWith("Kick")) {
       statusCache.delete(source);
     }
   }
-  emit("chat:reset", {});
-  chatOverlayMessages.length = 0;
   scheduleOpenVrFrameWrite(0);
   emitStatusSnapshot();
 
@@ -662,6 +682,7 @@ async function restartOpenVrOverlay() {
   }
 
   openVrFramePath = path.join(app.getPath("userData"), "openvr-frame.png");
+  openVrFrameDirty = true;
   try {
     mainWindow?.webContents.invalidate();
   } catch {
@@ -706,7 +727,12 @@ async function restartOpenVrOverlay() {
     status("OpenVR", "error", text);
   });
   openVrHost.stdin.on("error", (error) => debugLog(`OpenVR stdin error: ${cleanError(error)}`));
-  openVrHost.on("exit", (code) => {
+  const host = openVrHost;
+  host.on("error", (error) => {
+    if (openVrHost === host) status("OpenVR", "error", cleanError(error));
+  });
+  host.on("exit", (code) => {
+    if (openVrHost !== host) return;
     debugLog(`OpenVR host exited with ${code}`);
     status("OpenVR", code === 0 ? "stopped" : "error", `Host exited with ${code}`);
     openVrHost = undefined;
@@ -729,18 +755,11 @@ async function restartOpenVrOverlay() {
     }, ms);
   }
 
-  if (openVrStartupRefreshPending) {
-    openVrStartupRefreshPending = false;
-    setTimeout(() => {
-      if (!config.openVrOverlay.enabled || !openVrHost) {
-        return;
-      }
-      debugLog("Running one-time OpenVR startup refresh");
-      restartOpenVrOverlay().catch((error) => debugLog(`OpenVR startup refresh failed ${cleanError(error)}`));
-    }, 1500);
-  }
+  openVrFrameTimer = setInterval(() => {
+    if (pruneMessages(chatOverlayMessages, config.maxMessages)) scheduleOpenVrFrameWrite();
+  }, 1000);
 
-  restartAlertVrOverlay().catch((error) => debugLog(`Alert OpenVR startup failed ${cleanError(error)}`));
+  await restartAlertVrOverlay().catch((error) => debugLog(`Alert OpenVR startup failed ${cleanError(error)}`));
 }
 
 function handleOpenVrOutput(text) {
@@ -858,7 +877,7 @@ function applyOpenVrHostConfig(json) {
       worldLocked: config.openVrOverlay.worldLocked
     });
     saveConfig();
-    emit("config:updated", config);
+    emit("config:updated", publicConfig());
   } catch (error) {
     status("OpenVR", "error", cleanError(error));
   }
@@ -926,51 +945,6 @@ function getOpenVrHostPath() {
     ? path.join(process.resourcesPath, "app")
     : app.getAppPath();
   return path.join(basePath, "native", "OpenVRHost", "VrChatScreen.OpenVRHost.exe");
-}
-
-function escapeHtml(value) {
-  return String(value || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function renderChatOverlayText(parts, fallbackText) {
-  const safeParts = Array.isArray(parts) && parts.length ? parts : [{ type: "text", text: fallbackText || "" }];
-  return safeParts.map((part) => {
-    if (part?.type === "emote" && part.url) {
-      return `<img class="emote" src="${escapeHtml(part.url)}" alt="${escapeHtml(part.name || "emote")}" />`;
-    }
-    return `<span>${escapeHtml(part?.text || "")}</span>`;
-  }).join("");
-}
-
-function getChatOverlayBootstrapHtml() {
-  if (chatOverlayBootstrapHtml) {
-    return chatOverlayBootstrapHtml;
-  }
-
-  const candidatePaths = [
-    path.join(__dirname, "renderer", "chat-overlay.html"),
-    path.join(app.getAppPath(), "src", "renderer", "chat-overlay.html"),
-    path.join(process.resourcesPath || "", "app", "src", "renderer", "chat-overlay.html")
-  ].filter(Boolean);
-
-  for (const candidate of candidatePaths) {
-    try {
-      if (fs.existsSync(candidate)) {
-        chatOverlayBootstrapHtml = fs.readFileSync(candidate, "utf8");
-        debugLog(`Loaded chat overlay bootstrap html from ${candidate}`);
-        return chatOverlayBootstrapHtml;
-      }
-    } catch (error) {
-      debugLog(`Reading chat overlay html failed ${candidate}: ${cleanError(error)}`);
-    }
-  }
-
-  throw new Error(`Chat overlay HTML not found. Tried: ${candidatePaths.join(" | ")}`);
 }
 
 function primeCaptureWindow(win, width, height) {
@@ -1050,55 +1024,8 @@ async function syncChatOverlayWindow() {
     debugLog("Chat overlay helper not ready for sync yet");
     return;
   }
-  const payload = JSON.stringify(chatOverlayMessages.slice(-(config.maxMessages || MAX_MESSAGES)));
-  debugLog("Syncing chat overlay helper messages");
-  await win.webContents.executeJavaScript(`(() => {
-    const list = ${payload};
-    const target = document.getElementById("messages");
-    const escapeText = (value) => String(value || "").replace(/[&<>"']/g, (c) => {
-      if (c === "&") return "&amp;";
-      if (c === "<") return "&lt;";
-      if (c === ">") return "&gt;";
-      if (c === '"') return "&quot;";
-      return "&#39;";
-    });
-    const isSafeImageUrl = (value) => {
-      try {
-        const url = new URL(String(value || ""));
-        return url.protocol === "https:" || url.protocol === "http:";
-      } catch {
-        return false;
-      }
-    };
-    const renderParts = (parts, fallbackText) => {
-      const safeParts = Array.isArray(parts) && parts.length ? parts : [{ type: "text", text: fallbackText || "" }];
-      return safeParts.map((part) => {
-        if (part?.type === "emote" && isSafeImageUrl(part.url)) {
-          return '<img class="emote" src="' + escapeText(part.url) + '" alt="' + escapeText(part.name || "emote") + '" />';
-        }
-        return '<span>' + escapeText(part?.text || "") + '</span>';
-      }).join("");
-    };
-    if (!target) return;
-    if (!list.length) {
-      target.innerHTML = '<div class="empty">Waiting for chat</div>';
-      return;
-    }
-    target.innerHTML = list.map((item) => {
-      const colorStyle = item.color ? ' style="--author-color:' + escapeText(item.color) + '"' : '';
-      const platformClass = escapeText(item.platform || '');
-      return '<article class="message">' +
-        '<div class="row">' +
-          '<div class="meta">' +
-            '<span class="platform ' + platformClass + '">' + platformClass + '</span>' +
-            '<span class="author"' + colorStyle + '>' + escapeText(item.author || '') + '</span>' +
-          '</div>' +
-          '<p class="text ' + platformClass + '">' + renderParts(item.parts, item.text) + '</p>' +
-        '</div>' +
-      '</article>';
-    }).join('');
-    target.scrollTop = target.scrollHeight;
-  })()`);
+  const payload = JSON.stringify(overlayPayload(chatOverlayMessages, config));
+  await win.webContents.executeJavaScript(`window.updateChatOverlay(${payload})`);
   debugLog("Chat overlay helper messages synced");
 }
 
@@ -1514,7 +1441,10 @@ async function restartAlertVrOverlay() {
       debugLog(`Alert OpenVR stderr: ${text}`);
     }
   });
-  alertVrHost.on("exit", (code) => {
+  const host = alertVrHost;
+  host.on("error", (error) => debugLog(`Alert OpenVR host failed ${cleanError(error)}`));
+  host.on("exit", (code) => {
+    if (alertVrHost !== host) return;
     debugLog(`Alert OpenVR host exited with ${code}`);
     alertVrHost = undefined;
     clearInterval(alertVrFrameTimer);
@@ -1648,164 +1578,6 @@ function withTimeout(promise, ms, fallback) {
     promise,
     delay(ms).then(() => fallback)
   ]);
-}
-
-function createTwitchConnector(channels) {
-  let client;
-  let reconnectTimer;
-  let shouldRun = true;
-
-  return {
-    label: "Twitch",
-    async start() {
-      shouldRun = true;
-      status("Twitch", "connecting", channels.join(", "));
-      await refreshGlobalEmoteCaches().catch((error) => debugLog(`Emote cache load failed: ${cleanError(error)}`));
-
-      client = new tmi.Client({
-        connection: { reconnect: true, secure: true },
-        channels
-      });
-
-      client.on("message", (channel, userstate, text, self) => {
-        if (self) return;
-        message({
-          platform: "twitch",
-          channel: channel.replace(/^#/, ""),
-          author: userstate["display-name"] || userstate.username || "viewer",
-          text,
-          platformMessageId: userstate.id,
-          platformAuthorId: userstate["user-id"] || "",
-          parts: buildTwitchMessageParts(text, userstate.emotes),
-          color: userstate.color || "#a970ff",
-          badges: Object.keys(userstate.badges || {})
-        });
-      });
-
-      client.on("connected", () => status("Twitch", "connected", channels.join(", ")));
-      client.on("disconnected", (reason) => {
-        status("Twitch", "disconnected", reason);
-        if (shouldRun) {
-          reconnectTimer = setTimeout(() => this.start().catch((error) => status("Twitch", "error", cleanError(error))), 10000);
-        }
-      });
-
-      await client.connect().catch((error) => {
-        status("Twitch", "error", cleanError(error));
-        if (shouldRun) {
-          reconnectTimer = setTimeout(() => this.start().catch((retryError) => status("Twitch", "error", cleanError(retryError))), 10000);
-        }
-      });
-    },
-    async stop() {
-      shouldRun = false;
-      clearTimeout(reconnectTimer);
-      if (client?.readyState() === "OPEN") {
-        await client.disconnect();
-      }
-    }
-  };
-}
-
-function createYouTubeConnector(source) {
-  let interval;
-  let retryTimer;
-  let shouldRun = true;
-  let options;
-  const statusSource = `YouTube ${shortYouTubeSource(source)}`;
-
-  return {
-    label: statusSource,
-    async start() {
-      shouldRun = true;
-      await connect();
-    },
-    async stop() {
-      shouldRun = false;
-      clearInterval(interval);
-      clearTimeout(retryTimer);
-    }
-  };
-
-  async function connect() {
-    clearInterval(interval);
-    clearTimeout(retryTimer);
-    interval = undefined;
-    retryTimer = undefined;
-
-    if (!shouldRun) {
-      return;
-    }
-
-      let target;
-      try {
-        target = await resolveYouTubeTarget(source);
-      } catch (error) {
-        status(statusSource, "error", cleanError(error));
-        scheduleYouTubeRetry(statusSource, error);
-        return;
-      }
-
-      try {
-        status(statusSource, "connecting", target.label);
-        options = await fetchYouTubeLivePage(target.options);
-        status(statusSource, "connected", `${options.liveId}: waiting for messages`);
-        await pollYouTubeChat(statusSource, options);
-
-        interval = setInterval(() => {
-          pollYouTubeChat(statusSource, options).catch((error) => {
-            status(statusSource, "error", cleanError(error));
-            scheduleYouTubeRetry(statusSource, error);
-          });
-        }, 1250);
-      } catch (error) {
-        const state = isExplicitYouTubeVideoSource(source) ? "error" : "idle";
-        status(statusSource, state, `${cleanError(error)}. Retrying in ${Math.round(YOUTUBE_RETRY_MS / 1000)}s.`);
-        scheduleYouTubeRetry(statusSource, error);
-      }
-  }
-
-  function scheduleYouTubeRetry(sourceLabel, error) {
-    clearInterval(interval);
-    clearTimeout(retryTimer);
-    if (!shouldRun) {
-      return;
-    }
-
-    const detail = `${cleanError(error)}. Polling for a live chat every ${Math.round(YOUTUBE_RETRY_MS / 1000)}s.`;
-    status(sourceLabel, isExplicitYouTubeVideoSource(source) ? "retrying" : "idle", detail);
-    retryTimer = setTimeout(() => connect().catch((retryError) => scheduleYouTubeRetry(sourceLabel, retryError)), YOUTUBE_RETRY_MS);
-  }
-
-  async function pollYouTubeChat(sourceLabel, currentOptions) {
-    if (!shouldRun || !currentOptions) {
-      return;
-    }
-
-    const [items, continuation] = await fetchYouTubeChat(currentOptions);
-    currentOptions.continuation = continuation;
-    if (!items.length) {
-      return;
-    }
-
-    status(sourceLabel, "connected", `${currentOptions.liveId}: ${items.length} new`);
-    for (const item of items) {
-      message({
-        platform: "youtube",
-        channel: currentOptions.liveId,
-        author: item.author?.name || "viewer",
-        text: flattenYouTubeMessage(item.message),
-        platformMessageId: item.id,
-        platformAuthorId: item.author?.channelId,
-        moderationContext: {
-          liveId: currentOptions.liveId
-        },
-        parts: buildYouTubeMessageParts(item.message),
-        color: item.superchat?.color || "#ff3d3d",
-        badges: getYouTubeBadges(item)
-      });
-    }
-  }
 }
 
 function shortYouTubeSource(source) {
@@ -2281,81 +2053,6 @@ function getYouTubeBadges(item) {
   return badges;
 }
 
-function createKickConnector(slug) {
-  let socket;
-  let reconnectTimer;
-  let shouldRun = true;
-
-  return {
-    label: `Kick ${slug}`,
-    async start() {
-      shouldRun = true;
-      let roomId;
-      try {
-        roomId = await fetchKickChatroomId(slug);
-      } catch (error) {
-        status("Kick", "error", `${cleanError(error)}. Retrying in ${Math.round(KICK_RETRY_MS / 1000)}s.`);
-        reconnectTimer = setTimeout(() => this.start().catch((retryError) => status("Kick", "error", cleanError(retryError))), KICK_RETRY_MS);
-        return;
-      }
-
-      status("Kick", "connecting", `${slug} (${roomId})`);
-
-      socket = new WebSocket(`wss://ws-us2.pusher.com/app/${KICK_PUSHER_KEY}?protocol=7&client=js&version=8.4.0&flash=false`);
-
-      socket.on("open", () => {
-        socket.send(JSON.stringify({
-          event: "pusher:subscribe",
-          data: { auth: "", channel: `chatrooms.${roomId}.v2` }
-        }));
-      });
-
-      socket.on("message", (raw) => {
-        const event = parseJson(raw.toString());
-        if (!event) return;
-
-        if (event.event === "pusher:connection_established") {
-          status("Kick", "connected", slug);
-          return;
-        }
-
-        const data = parseJson(event.data);
-        const body = parseKickMessage(data);
-        if (!body) return;
-
-        message({
-          platform: "kick",
-          channel: slug,
-          author: body.author,
-          text: body.text,
-          platformMessageId: body.messageId,
-          platformAuthorId: body.userId,
-          moderationContext: {
-            messageId: body.messageId
-          },
-          parts: body.parts,
-          color: "#53fc18",
-          badges: body.badges
-        });
-      });
-
-      socket.on("close", () => {
-        status("Kick", "disconnected", slug);
-        if (shouldRun) {
-          reconnectTimer = setTimeout(() => this.start().catch((error) => status("Kick", "error", cleanError(error))), 5000);
-        }
-      });
-
-      socket.on("error", (error) => status("Kick", "error", cleanError(error)));
-    },
-    async stop() {
-      shouldRun = false;
-      clearTimeout(reconnectTimer);
-      socket?.close();
-    }
-  };
-}
-
 async function fetchKickChatroomId(slug) {
   const details = await fetchKickChannelDetails(slug);
   if (!details.roomId) {
@@ -2548,14 +2245,6 @@ function handleOpenVrInput(json) {
   }
 }
 
-async function restartSuiteServices() {
-  await restartAlertServer().catch((error) => status("Alerts", "error", cleanError(error)));
-  await restartAlertVrOverlay().catch((error) => debugLog(`Alert OpenVR restart failed ${cleanError(error)}`));
-  if (config.obs.autoConnect) {
-    connectControlProvider().catch((error) => status(getControlProviderLabel(), "error", cleanError(error)));
-  }
-}
-
 async function restartAlertServer() {
   await stopAlertServer();
 
@@ -2689,102 +2378,6 @@ function triggerAlert(input = {}) {
   return payload;
 }
 
-function getControlProviderLabel() {
-  return config.controlProvider === "streamlabs-desktop" ? "Streamlabs" : "OBS";
-}
-
-async function connectControlProvider() {
-  if (config.controlProvider === "streamlabs-desktop") {
-    return connectStreamlabsDesktop();
-  }
-  return connectObs();
-}
-
-function disconnectControlProvider() {
-  if (config.controlProvider === "streamlabs-desktop") {
-    status("Streamlabs", "disconnected", "Disconnected by user");
-    return { connected: false };
-  }
-  disconnectObs();
-  status("OBS", "disconnected", "Disconnected by user");
-  return { connected: false };
-}
-
-async function connectObs() {
-  disconnectObs();
-  status("OBS", "connecting", `${config.obs.host}:${config.obs.port}`);
-
-  const socket = new WebSocket(`ws://${config.obs.host}:${config.obs.port}`);
-  obsSocket = socket;
-  obsIdentified = false;
-
-  socket.on("message", (data) => handleObsMessage(socket, data));
-  socket.on("close", () => {
-    if (obsSocket === socket) {
-      obsSocket = undefined;
-      obsIdentified = false;
-      status("OBS", "disconnected", "OBS WebSocket closed");
-    }
-  });
-  socket.on("error", (error) => status("OBS", "error", cleanError(error)));
-
-  await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("OBS connection timed out")), 8000);
-    socket.once("open", () => {
-      clearTimeout(timeout);
-      resolve();
-    });
-    socket.once("error", (error) => {
-      clearTimeout(timeout);
-      reject(error);
-    });
-  });
-
-  return { connected: true };
-}
-
-function slobsCall(resource, method, args = []) {
-  const request = JSON.stringify({
-    jsonrpc: "2.0",
-    id: Date.now(),
-    method,
-    params: { resource, args }
-  }) + "\n";
-
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection("\\\\.\\pipe\\slobs");
-    let buffer = "";
-    const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error("Timed out connecting to Streamlabs Desktop API"));
-    }, 2500);
-
-    socket.on("connect", () => socket.write(request));
-    socket.on("data", (data) => {
-      buffer += data.toString("utf8");
-      const line = buffer.split("\n").find((item) => item.trim());
-      if (!line) return;
-      clearTimeout(timer);
-      socket.end();
-      try {
-        const response = JSON.parse(line);
-        if (response.error) {
-          reject(new Error(response.error.message || JSON.stringify(response.error)));
-          return;
-        }
-        resolve(response.result);
-      } catch (error) {
-        reject(error);
-      }
-    });
-    socket.on("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    socket.on("close", () => clearTimeout(timer));
-  });
-}
-
 async function ensureOAuthCallbackServer() {
   if (oauthCallbackServer?.listening) {
     return;
@@ -2835,46 +2428,6 @@ async function handleOAuthCallback(request, response) {
   });
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(`<h1>${escapeHtml(getOAuthLabel(pending.platform))} connected</h1><p>You can close this browser tab and return to the app.</p>`);
-}
-
-function buildOAuthAuthorizeUrl(platform, account, state, codeChallenge) {
-  const redirectUri = getOAuthRedirectUri(platform);
-  const scopes = getOAuthScopes(platform);
-  const params = new URLSearchParams();
-  params.set("response_type", "code");
-  params.set("client_id", account.clientId);
-  params.set("redirect_uri", redirectUri);
-  params.set("state", state);
-
-  if (platform === "twitch") {
-    params.set("scope", scopes.join(" "));
-    return `https://id.twitch.tv/oauth2/authorize?${params.toString()}`;
-  }
-
-  if (platform === "youtube") {
-    params.set("scope", scopes.join(" "));
-    params.set("access_type", "offline");
-    params.set("prompt", "consent");
-    params.set("code_challenge", codeChallenge);
-    params.set("code_challenge_method", "S256");
-    return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
-  }
-
-  if (platform === "kick") {
-    params.set("redirect_uri", redirectUri);
-    params.set("scope", scopes.join(" "));
-    params.set("code_challenge", codeChallenge);
-    params.set("code_challenge_method", "S256");
-    return `https://id.kick.com/oauth/authorize?${params.toString()}`;
-  }
-
-  throw new Error(`Unsupported OAuth platform: ${platform}`);
-}
-
-function createPkcePair() {
-  const verifier = crypto.randomBytes(48).toString("base64url");
-  const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
-  return { verifier, challenge };
 }
 
 function waitForOAuthCode(platform, authWindow) {
@@ -2954,9 +2507,6 @@ async function beginOAuthLogin(platform) {
 
     if (platform === "twitch" && !config.moderation.twitchUsername && profile.login) {
       config.moderation.twitchUsername = profile.login;
-      if (!config.moderation.twitchOAuthToken) {
-        config.moderation.twitchOAuthToken = tokens.access_token;
-      }
       saveAndBroadcastConfig();
     }
 
@@ -2970,83 +2520,8 @@ async function beginOAuthLogin(platform) {
   }
 }
 
-async function exchangeOAuthCode(platform, account, code, codeVerifier) {
-  const redirectUri = getOAuthRedirectUri(platform);
-  const body = new URLSearchParams();
-  body.set("grant_type", "authorization_code");
-  body.set("client_id", account.clientId);
-  body.set("client_secret", account.clientSecret);
-  body.set("redirect_uri", redirectUri);
-  body.set("code", code);
-  if (platform !== "twitch") {
-    body.set("code_verifier", codeVerifier);
-  }
-
-  const url = platform === "twitch"
-    ? "https://id.twitch.tv/oauth2/token"
-    : platform === "youtube"
-      ? "https://oauth2.googleapis.com/token"
-      : "https://id.kick.com/oauth/token";
-
-  const response = await axios.post(url, body.toString(), {
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      "accept": "application/json"
-    }
-  });
-  return response.data;
-}
-
-async function fetchOAuthProfile(platform, accessToken) {
-  if (platform === "twitch") {
-    const response = await axios.get("https://id.twitch.tv/oauth2/validate", {
-      headers: { Authorization: `OAuth ${accessToken}` }
-    });
-    return {
-      login: response.data.login,
-      displayName: response.data.login,
-      userId: String(response.data.user_id || ""),
-      scopes: Array.isArray(response.data.scopes) ? response.data.scopes : []
-    };
-  }
-
-  if (platform === "youtube") {
-    const response = await axios.get("https://www.googleapis.com/oauth2/v2/userinfo", {
-      headers: { Authorization: `Bearer ${accessToken}` }
-    });
-    return {
-      login: response.data.email || response.data.name || "",
-      displayName: response.data.name || response.data.email || "",
-      email: response.data.email || "",
-      userId: String(response.data.id || ""),
-      scopes: getOAuthScopes(platform)
-    };
-  }
-
-  if (platform === "kick") {
-    const [userResponse, introspectResponse] = await Promise.all([
-      axios.get("https://api.kick.com/public/v1/users", {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      }),
-      axios.post("https://api.kick.com/public/v1/token/introspect", undefined, {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      })
-    ]);
-    const user = userResponse.data?.data?.[0] || {};
-    return {
-      login: user.name || user.email || "",
-      displayName: user.name || user.email || "",
-      email: user.email || "",
-      userId: String(user.user_id || ""),
-      scopes: String(introspectResponse.data?.data?.scope || "").split(/\s+/).filter(Boolean)
-    };
-  }
-
-  throw new Error(`Unsupported OAuth platform: ${platform}`);
-}
-
 async function getOAuthStatus(platform) {
-  const account = getOAuthAccount(platform);
+  let account = getOAuthAccount(platform);
   const label = getOAuthLabel(platform);
 
   if (!account.clientId || !account.clientSecret) {
@@ -3071,6 +2546,11 @@ async function getOAuthStatus(platform) {
     };
   }
 
+  try {
+    account = await renewOAuth(platform);
+  } catch (error) {
+    return { platform, configured: true, connected: false, valid: false, needsLogin: oauthErrorNeedsLogin(error), detail: `${label} renewal failed: ${cleanError(error)}` };
+  }
   if (account.expiresAt && Date.now() >= (Number(account.expiresAt) - 60_000)) {
     return {
       platform,
@@ -3083,7 +2563,14 @@ async function getOAuthStatus(platform) {
   }
 
   try {
-    const profile = await fetchOAuthProfile(platform, account.accessToken);
+    let profile;
+    try {
+      profile = await fetchOAuthProfile(platform, account.accessToken);
+    } catch (error) {
+      if (error?.response?.status !== 401 || !account.refreshToken) throw error;
+      account = await renewOAuth(platform, true);
+      profile = await fetchOAuthProfile(platform, account.accessToken);
+    }
     const next = {};
     if (profile.login && profile.login !== account.login) next.login = profile.login;
     if (profile.displayName && profile.displayName !== account.displayName) next.displayName = profile.displayName;
@@ -3141,6 +2628,7 @@ function oauthErrorNeedsLogin(error, detail = "") {
 
 async function logoutOAuth(platform) {
   const account = getOAuthAccount(platform);
+  clearOAuthAccount(platform);
   if (account.accessToken) {
     try {
       if (platform === "twitch") {
@@ -3159,7 +2647,6 @@ async function logoutOAuth(platform) {
     }
   }
 
-  clearOAuthAccount(platform);
   if (platform === "twitch" && config.moderation.twitchOAuthToken === account.accessToken) {
     config.moderation.twitchOAuthToken = "";
     saveAndBroadcastConfig();
@@ -3178,273 +2665,6 @@ function escapeHtml(value) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
-}
-
-async function connectStreamlabsDesktop() {
-  status("Streamlabs", "connecting", "Connecting to local desktop API");
-  const activeScene = await slobsCall("ScenesService", "activeScene");
-  status("Streamlabs", "connected", activeScene?.name || "Ready");
-  return { connected: true };
-}
-
-async function discoverStreamlabsState() {
-  const [activeScene, scenes, audioSources] = await Promise.all([
-    slobsCall("ScenesService", "activeScene"),
-    slobsCall("ScenesService", "getScenes"),
-    slobsCall("AudioService", "getSourcesForCurrentScene")
-  ]);
-
-  return {
-    currentScene: activeScene?.name || "",
-    scenes: (scenes || []).map((scene) => ({ id: scene.id, name: scene.name })).filter((scene) => scene.id && scene.name),
-    audioInputs: (audioSources || []).map((source) => ({
-      id: source.id || source.sourceId || source.resourceId,
-      resourceId: source.resourceId,
-      name: source.name || source.sourceId || "Audio Source",
-      muted: Boolean(source.muted)
-    })).filter((source) => source.resourceId)
-  };
-}
-
-async function discoverObsState() {
-  const [currentScene, sceneList, inputList] = await Promise.all([
-    obsRequest("GetCurrentProgramScene"),
-    obsRequest("GetSceneList"),
-    obsRequest("GetInputList")
-  ]);
-
-  const inputs = Array.isArray(inputList?.inputs) ? inputList.inputs : [];
-  const normalizedInputs = inputs.map((input) => ({
-    id: String(input.inputUuid || input.inputName || ""),
-    name: String(input.inputName || ""),
-    kind: String(input.inputKind || "")
-  })).filter((input) => input.name);
-
-  const audioInputs = normalizedInputs.filter((input) => /audio|wasapi|pulse|coreaudio|alsa|jack|ffmpeg|mic/i.test(input.kind || input.name));
-  const audioStates = await Promise.all(audioInputs.map(async (input) => {
-    try {
-      const mute = await obsRequest("GetInputMute", { inputName: input.name });
-      return { ...input, muted: Boolean(mute?.inputMuted) };
-    } catch {
-      return { ...input, muted: false };
-    }
-  }));
-
-  return {
-    currentScene: currentScene?.currentProgramSceneName || "",
-    scenes: (sceneList?.scenes || []).map((scene) => ({
-      id: String(scene.sceneUuid || scene.sceneIndex || scene.sceneName || ""),
-      name: String(scene.sceneName || "")
-    })).filter((scene) => scene.name),
-    audioInputs: audioStates,
-    videoInputs: normalizedInputs.filter((input) => /video|camera|capture|dshow|avfoundation|v4l2|vlc/i.test(input.kind || input.name))
-  };
-}
-
-async function getControlProviderState() {
-  if (config.controlProvider === "streamlabs-desktop") {
-    const state = await discoverStreamlabsState();
-    return {
-      provider: "streamlabs-desktop",
-      currentScene: state.currentScene,
-      scenes: state.scenes,
-      audioInputs: state.audioInputs,
-      videoInputs: []
-    };
-  }
-
-  if (!obsSocket || obsSocket.readyState !== WebSocket.OPEN || !obsIdentified) {
-    await connectObs();
-  }
-
-  const state = await discoverObsState();
-  return {
-    provider: "obs",
-    currentScene: state.currentScene,
-    scenes: state.scenes,
-    audioInputs: state.audioInputs,
-    videoInputs: state.videoInputs
-  };
-}
-
-function disconnectObs() {
-  for (const pending of obsPendingRequests.values()) {
-    pending.reject(new Error("OBS disconnected"));
-  }
-  obsPendingRequests.clear();
-
-  if (obsSocket && obsSocket.readyState === WebSocket.OPEN) {
-    obsSocket.close();
-  }
-  obsSocket = undefined;
-  obsIdentified = false;
-}
-
-function handleObsMessage(socket, data) {
-  const message = parseJson(data.toString());
-  if (!message) return;
-
-  if (message.op === 0) {
-    const identify = { rpcVersion: 1 };
-    const auth = message.d?.authentication;
-    if (auth?.salt && auth?.challenge) {
-      identify.authentication = createObsAuthentication(config.obs.password, auth.salt, auth.challenge);
-    }
-    socket.send(JSON.stringify({ op: 1, d: identify }));
-    return;
-  }
-
-  if (message.op === 2) {
-    obsIdentified = true;
-    status("OBS", "connected", "OBS WebSocket ready");
-    return;
-  }
-
-  if (message.op === 7) {
-    const requestId = message.d?.requestId;
-    const pending = obsPendingRequests.get(requestId);
-    if (!pending) return;
-    obsPendingRequests.delete(requestId);
-
-    if (message.d?.requestStatus?.result) {
-      pending.resolve(message.d?.responseData || {});
-    } else {
-      pending.reject(new Error(message.d?.requestStatus?.comment || "OBS request failed"));
-    }
-  }
-}
-
-function createObsAuthentication(password, salt, challenge) {
-  const secret = crypto.createHash("sha256").update(`${password}${salt}`).digest("base64");
-  return crypto.createHash("sha256").update(`${secret}${challenge}`).digest("base64");
-}
-
-async function obsRequest(requestType, requestData = {}) {
-  if (!obsSocket || obsSocket.readyState !== WebSocket.OPEN || !obsIdentified) {
-    throw new Error("OBS is not connected");
-  }
-
-  const requestId = `req-${++obsRequestId}`;
-  const promise = new Promise((resolve, reject) => {
-    obsPendingRequests.set(requestId, { resolve, reject });
-    setTimeout(() => {
-      if (obsPendingRequests.delete(requestId)) {
-        reject(new Error(`${requestType} timed out`));
-      }
-    }, 8000);
-  });
-
-  obsSocket.send(JSON.stringify({ op: 6, d: { requestType, requestId, requestData } }));
-  return promise;
-}
-
-async function runStreamDeckAction(action) {
-  const deck = config.streamDeck;
-  if (config.controlProvider === "streamlabs-desktop") {
-    const streamlabsState = await discoverStreamlabsState();
-    const actions = {
-      switchScene: async () => {
-        const sceneName = requireValue({ sceneName: deck.sceneName }, "Scene name").sceneName;
-        const scene = streamlabsState.scenes.find((item) => item.name === sceneName) ||
-          (await slobsCall("ScenesService", "getScenes")).find((item) => item.name === sceneName);
-        if (!scene?.id) {
-          throw new Error(`Streamlabs scene not found: ${sceneName}`);
-        }
-        await slobsCall("ScenesService", "makeSceneActive", [scene.id]);
-        return { sceneName };
-      },
-      toggleMic: async () => {
-        const inputName = requireValue({ inputName: deck.microphoneInput }, "Microphone input").inputName;
-        const source = streamlabsState.audioInputs.find((item) => item.name === inputName || item.id === inputName || item.resourceId === inputName);
-        if (!source?.resourceId) {
-          throw new Error(`Streamlabs audio source not found: ${inputName}`);
-        }
-        await slobsCall(source.resourceId, "setMuted", [!source.muted]);
-        return { inputName, muted: !source.muted };
-      }
-    };
-    const handler = actions[action];
-    if (!handler) {
-      throw new Error("This deck action is not wired for Streamlabs Desktop yet");
-    }
-    const result = await handler();
-    status("Streamlabs", "connected", `Ran ${action}`);
-    return result;
-  }
-
-  const actions = {
-    startStream: () => obsRequest("StartStream"),
-    stopStream: () => obsRequest("StopStream"),
-    startRecord: () => obsRequest("StartRecord"),
-    stopRecord: () => obsRequest("StopRecord"),
-    saveReplay: () => obsRequest("SaveReplayBuffer"),
-    switchScene: () => obsRequest("SetCurrentProgramScene", requireValue({ sceneName: deck.sceneName }, "Scene name")),
-    toggleMic: () => obsRequest("ToggleInputMute", requireValue({ inputName: deck.microphoneInput }, "Microphone input")),
-    studioMode: () => obsRequest("ToggleStudioMode")
-  };
-
-  const handler = actions[action];
-  if (!handler) {
-    throw new Error(`Unknown stream deck action: ${action}`);
-  }
-
-  const result = await handler();
-  status("OBS", "connected", `Ran ${action}`);
-  return result;
-}
-
-async function setProviderScene(sceneName) {
-  const targetName = String(sceneName || "").trim();
-  if (!targetName) {
-    throw new Error("Scene name is required");
-  }
-
-  if (config.controlProvider === "streamlabs-desktop") {
-    const scenes = await slobsCall("ScenesService", "getScenes");
-    const scene = (scenes || []).find((item) => item.name === targetName);
-    if (!scene?.id) {
-      throw new Error(`Streamlabs scene not found: ${targetName}`);
-    }
-    await slobsCall("ScenesService", "makeSceneActive", [scene.id]);
-    status("Streamlabs", "connected", `Scene: ${targetName}`);
-    return { sceneName: targetName };
-  }
-
-  await obsRequest("SetCurrentProgramScene", { sceneName: targetName });
-  status("OBS", "connected", `Scene: ${targetName}`);
-  return { sceneName: targetName };
-}
-
-async function toggleProviderAudio(inputName) {
-  const targetName = String(inputName || "").trim();
-  if (!targetName) {
-    throw new Error("Audio input name is required");
-  }
-
-  if (config.controlProvider === "streamlabs-desktop") {
-    const state = await discoverStreamlabsState();
-    const source = state.audioInputs.find((item) => item.name === targetName || item.id === targetName || item.resourceId === targetName);
-    if (!source?.resourceId) {
-      throw new Error(`Streamlabs audio source not found: ${targetName}`);
-    }
-    await slobsCall(source.resourceId, "setMuted", [!source.muted]);
-    status("Streamlabs", "connected", `${!source.muted ? "Muted" : "Unmuted"} ${targetName}`);
-    return { inputName: targetName, muted: !source.muted };
-  }
-
-  const mute = await obsRequest("GetInputMute", { inputName: targetName });
-  const nextMuted = !Boolean(mute?.inputMuted);
-  await obsRequest("SetInputMute", { inputName: targetName, inputMuted: nextMuted });
-  status("OBS", "connected", `${nextMuted ? "Muted" : "Unmuted"} ${targetName}`);
-  return { inputName: targetName, muted: nextMuted };
-}
-
-function requireValue(value, label) {
-  const key = Object.keys(value)[0];
-  if (!String(value[key] || "").trim()) {
-    throw new Error(`${label} is required`);
-  }
-  return value;
 }
 
 async function runModerationAction(action, target) {
@@ -3828,7 +3048,7 @@ async function runYouTubeModerationAction(action, target) {
 }
 
 async function tryTwitchApiModerationAction(action, target) {
-  const oauth = getOAuthAccount("twitch");
+  const oauth = await renewOAuth("twitch");
   const accessToken = String(oauth.accessToken || "").trim();
   const clientId = String(oauth.clientId || "").trim();
   if (!accessToken || !clientId) {
@@ -3922,7 +3142,7 @@ async function fetchTwitchUserIds(logins, accessToken, clientId) {
 }
 
 async function tryYouTubeApiModerationAction(action, target) {
-  const account = getOAuthAccount("youtube");
+  const account = await renewOAuth("youtube");
   const accessToken = String(account.accessToken || "").trim();
   if (!accessToken) {
     throw new Error("Login to YouTube in Accounts first");
@@ -4014,7 +3234,7 @@ async function runKickModerationAction(action, target) {
 }
 
 async function tryKickApiModerationAction(action, target) {
-  const account = getOAuthAccount("kick");
+  const account = await renewOAuth("kick");
   const accessToken = String(account.accessToken || "").trim();
   const scopes = Array.isArray(account.scopes) ? account.scopes : [];
   if (!accessToken || !scopes.includes("moderation:ban")) {
@@ -4208,7 +3428,7 @@ async function getTwitchModerationCredentials() {
     };
   }
 
-  const oauthToken = String(getOAuthAccount("twitch").accessToken || "").trim();
+  const oauthToken = String((await renewOAuth("twitch")).accessToken || "").trim();
   if (oauthToken) {
     const profile = await validateTwitchToken(oauthToken);
     return {
@@ -4427,7 +3647,7 @@ async function checkForAppUpdates({ manual = false } = {}) {
   }
 }
 
-ipcMain.handle("config:get", () => config);
+ipcMain.handle("config:get", () => publicConfig());
 ipcMain.handle("app:version", () => app.getVersion());
 ipcMain.handle("status:get", () => [...statusCache.values()]);
 ipcMain.handle("updates:check", () => checkForAppUpdates({ manual: true }));
@@ -4439,21 +3659,43 @@ ipcMain.handle("youtube:sign-in", () => {
 ipcMain.handle("auth:status", async (_event, platform) => getBrowserAuthSummary(String(platform || "")));
 ipcMain.handle("auth:sign-in", async (_event, platform) => openBrowserSignInWindow(String(platform || "")));
 ipcMain.handle("auth:logout", async (_event, platform) => clearBrowserAuth(String(platform || "")));
-ipcMain.handle("oauth:login", async (_event, platform) => beginOAuthLogin(String(platform || "")));
-ipcMain.handle("oauth:logout", async (_event, platform) => logoutOAuth(String(platform || "")));
+ipcMain.handle("oauth:login", async (_event, platform) => { await beginOAuthLogin(String(platform || "")); return publicConfig(); });
+ipcMain.handle("oauth:logout", async (_event, platform) => { await logoutOAuth(String(platform || "")); return publicConfig(); });
 ipcMain.handle("oauth:status", async (_event, platform) => getOAuthStatus(String(platform || "")));
-ipcMain.handle("config:save", async (_event, value) => {
-  config = normalizeConfig(value);
-  saveConfig();
+ipcMain.handle("config:save", (_event, value, reconnect) => queueSettings(async () => {
+  const previous = config;
+  const next = normalizeConfig(value);
+  for (const platform of Object.keys(next.oauth)) {
+    const old = previous.oauth[platform];
+    const { clientId, clientSecret } = next.oauth[platform];
+    next.oauth[platform] = { ...(old.clientId === clientId && old.clientSecret === clientSecret ? old : getDefaultOAuthAccount()), clientId, clientSecret };
+  }
+  if (value.moderation?.twitchOAuthToken === previous.oauth.twitch.accessToken) {
+    next.moderation.twitchOAuthToken = "";
+  }
+  const changes = settingsChanges(previous, next, reconnect === true);
+  writeConfig(configPath, next, safeStorage);
+  config = next;
   mainWindow?.setOpacity(config.opacity);
   mainWindow?.setAlwaysOnTop(config.alwaysOnTop, "screen-saver");
-  config.clickThrough = false;
-  setClickThrough(false);
-  await restartConnectors();
-  await restartOpenVrOverlay();
-  await restartSuiteServices();
-  return config;
-});
+  config.clickThrough = clickThrough;
+  if (changes.chat) await restartConnectors();
+  if (changes.alerts) {
+    await restartAlertServer().catch((error) => status("Alerts", "error", cleanError(error)));
+    if (!changes.vr) await restartAlertVrOverlay();
+  }
+  if (changes.vr) await restartOpenVrOverlay();
+  if (changes.control) {
+    disconnectObs();
+    disconnectControlProvider();
+    if (config.obs.autoConnect) await connectControlProvider().catch((error) => status(getControlProviderLabel(), "error", cleanError(error)));
+  }
+  if (changes.appearance) {
+    pruneMessages(chatOverlayMessages, config.maxMessages);
+    scheduleOpenVrFrameWrite();
+  }
+  return publicConfig();
+}));
 
 ipcMain.handle("alerts:test", (_event, value) => triggerAlert(value));
 ipcMain.handle("alerts:url", () => getAlertBrowserSourceUrl());
@@ -4480,7 +3722,7 @@ ipcMain.handle("provider:set-scene", async (_event, sceneName) => setProviderSce
 ipcMain.handle("provider:toggle-audio", async (_event, inputName) => toggleProviderAudio(inputName));
 ipcMain.handle("moderation:action", async (_event, action, target) => runModerationAction(action, target));
 
-ipcMain.handle("openvr:toggle", async () => {
+ipcMain.handle("openvr:toggle", () => queueSettings(async () => {
   config.openVrOverlay.enabled = !config.openVrOverlay.enabled;
   saveAndBroadcastConfig();
   mainWindow?.setOpacity(config.opacity);
@@ -4493,8 +3735,8 @@ ipcMain.handle("openvr:toggle", async () => {
     openVrFrameDirty = true;
     await writeOpenVrFrame().catch((error) => debugLog(`Toggle OpenVR frame write failed ${cleanError(error)}`));
   }
-  return config;
-});
+  return publicConfig();
+}));
 
 ipcMain.handle("overlay:set-click-through", (_event, enabled) => {
   setClickThrough(enabled);
@@ -4526,15 +3768,25 @@ app.whenReady().then(async () => {
   mainWindow.setOpacity(config.opacity);
   await restartConnectors();
   debugLog("connectors restarted");
+  await restartAlertServer().catch((error) => status("Alerts", "error", cleanError(error)));
   await restartOpenVrOverlay();
-  await restartSuiteServices();
+  if (config.obs.autoConnect) connectControlProvider().catch((error) => status(getControlProviderLabel(), "error", cleanError(error)));
+  oauthRenewalTimer = setInterval(() => {
+    for (const platform of Object.keys(config.oauth)) {
+      renewOAuth(platform).catch((error) => debugLog(`${platform} OAuth renewal failed (HTTP ${error?.response?.status || "unavailable"})`));
+    }
+  }, 60_000);
   debugLog("startup complete");
   if (config.updates?.checkOnStartup !== false) {
     setTimeout(() => {
       checkForAppUpdates().catch((error) => debugLog(`startup update check failed ${cleanError(error)}`));
     }, 1800);
   }
-}).catch((error) => debugLog(`startup failed ${cleanError(error)} ${error?.stack || ""}`));
+}).catch((error) => {
+  debugLog(`startup failed ${cleanError(error)} ${error?.stack || ""}`);
+  dialog.showErrorBox("VR Chat Screen could not start", cleanError(error));
+  app.quit();
+});
 
 function registerClickThroughHotkeys() {
   const accelerators = ["CommandOrControl+Shift+V", "CommandOrControl+Alt+V", "F8"];
@@ -4554,6 +3806,8 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", async () => {
+  clearInterval(oauthRenewalTimer);
+  disconnectObs();
   globalShortcut.unregisterAll();
   oauthCallbackServer?.close();
   for (const win of moderationWindows.values()) {
@@ -4564,6 +3818,7 @@ app.on("before-quit", async () => {
   }
   moderationWindows.clear();
   await stopOpenVrOverlay();
+  await stopAlertVrOverlay();
   for (const connector of activeConnectors) {
     await connector.stop().catch(() => {});
   }

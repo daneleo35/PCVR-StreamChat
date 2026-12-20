@@ -4,7 +4,7 @@ contextBridge.exposeInMainWorld("vrChat", {
   getConfig: () => ipcRenderer.invoke("config:get"),
   getAppVersion: () => ipcRenderer.invoke("app:version"),
   getStatuses: () => ipcRenderer.invoke("status:get"),
-  saveConfig: (config) => ipcRenderer.invoke("config:save", config),
+  saveConfig: (config, reconnect = false) => ipcRenderer.invoke("config:save", config, reconnect),
   checkForUpdates: () => ipcRenderer.invoke("updates:check"),
   getAuthStatus: (platform) => ipcRenderer.invoke("auth:status", platform),
   signInToService: (platform) => ipcRenderer.invoke("auth:sign-in", platform),
@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld("vrChat", {
   onAlert: (callback) => ipcRenderer.on("suite:alert", (_event, value) => callback(value)),
   onStatus: (callback) => ipcRenderer.on("chat:status", (_event, value) => callback(value)),
   onReset: (callback) => ipcRenderer.on("chat:reset", callback),
+  onChatStatusesReset: (callback) => ipcRenderer.on("chat:statuses-reset", () => callback()),
   onConfigUpdated: (callback) => ipcRenderer.on("config:updated", (_event, value) => callback(value)),
+  onOAuthUpdated: (callback) => ipcRenderer.on("oauth:updated", (_event, value) => callback(value)),
   onClickThrough: (callback) => ipcRenderer.on("overlay:click-through", (_event, value) => callback(value))
 });

@@ -100,6 +100,10 @@ async function init() {
   window.vrChat.onMessage(addMessage);
   window.vrChat.onAlert(showAlertPreview);
   window.vrChat.onStatus(updateStatus);
+  window.vrChat.onChatStatusesReset(() => {
+    for (const source of statuses.keys()) if (isChatStatusSource(source)) statuses.delete(source);
+    renderStatuses();
+  });
   window.vrChat.onReset(() => {
     messages.replaceChildren();
     emptyChat.hidden = false;
@@ -145,6 +149,13 @@ async function init() {
     refreshProviderState();
     renderStatuses();
   });
+  window.vrChat.onOAuthUpdated((value) => {
+    if (!config) return;
+    const oldToken = config.moderation.twitchOAuthToken;
+    config.oauth = value.oauth;
+    config.moderation.twitchOAuthToken = value.moderation.twitchOAuthToken;
+    if (fields.modTwitchToken.value === oldToken) fields.modTwitchToken.value = config.moderation.twitchOAuthToken;
+  });
 
   document.getElementById("settingsButton").addEventListener("click", () => settingsPanel.classList.toggle("open"));
   document.getElementById("hideSettingsButton").addEventListener("click", () => settingsPanel.classList.remove("open"));
@@ -153,7 +164,7 @@ async function init() {
   document.getElementById("lockButton").addEventListener("click", async () => {
     config.clickThrough = await window.vrChat.toggleClickThrough();
   });
-  document.getElementById("saveButton").addEventListener("click", () => save({ closePanel: false, label: "Reconnecting", rehydrate: true }));
+  document.getElementById("saveButton").addEventListener("click", () => save({ closePanel: false, label: "Reconnecting", rehydrate: true, reconnect: true }));
   document.getElementById("chatScrollUpButton").addEventListener("click", () => {
     closeMessageActions();
     messages.scrollBy({ top: -Math.max(120, messages.clientHeight * 0.65), behavior: "smooth" });
@@ -400,7 +411,7 @@ function scheduleAutoSave(delay = 700) {
   autoSaveTimer = setTimeout(() => save({ closePanel: false, label: "Auto-saving", rehydrate: false }), delay);
 }
 
-async function save({ closePanel = false, label = "Saving", rehydrate = false } = {}) {
+async function save({ closePanel = false, label = "Saving", rehydrate = false, reconnect = false } = {}) {
   if (saveInFlight) {
     scheduleAutoSave(350);
     return;
@@ -411,7 +422,7 @@ async function save({ closePanel = false, label = "Saving", rehydrate = false } 
   saveButton.textContent = label;
 
   try {
-    config = await window.vrChat.saveConfig(readForm());
+    config = await window.vrChat.saveConfig(readForm(), reconnect);
     applyConfig(config);
     if (rehydrate) {
       hydrateForm(config);
@@ -795,6 +806,7 @@ function splitList(value) {
 }
 
 function applyConfig(value) {
+  while (messages.querySelectorAll(".message").length > value.maxMessages) messages.querySelector(".message")?.remove();
   overlay.style.setProperty("--overlay-opacity", value.opacity);
   overlay.style.setProperty("--font-scale", value.fontScale);
   document.body.classList.toggle("compact", value.compactMode);

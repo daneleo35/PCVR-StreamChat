@@ -75,3 +75,9 @@ The packaged app will be created here:
 dist\VR Chat Screen-win32-x64
 ```
 
+For a Windows installer, install Inno Setup 6 and run `npm run installer`.
+Set `ISCC_PATH` if the compiler is installed in a nonstandard location.
+The setup executable is written to `installer/`. Existing Squirrel installations can be uninstalled separately; the new installer uses a different installation directory.
+
+Run the automated regression checks with `npm test`.
+

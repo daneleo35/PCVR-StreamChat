@@ -6,7 +6,7 @@ PCVR StreamChat can check GitHub releases for updates on startup.
 
 ## Current release line
 
-The current published release is `v1.0.0`.
+The current release line is `v2.2.0`.
 
 ### What it does
 
