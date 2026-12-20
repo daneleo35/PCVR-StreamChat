@@ -1,4 +1,5 @@
 const MESSAGE_LIFETIME_MS = 5 * 60 * 1000;
+const { layoutOptions } = require("./renderer/chat-layout");
 
 function pruneMessages(messages, maxMessages, now = Date.now()) {
   const cutoff = now - MESSAGE_LIFETIME_MS;
@@ -10,7 +11,7 @@ function pruneMessages(messages, maxMessages, now = Date.now()) {
 
 function overlayPayload(messages, config) {
   pruneMessages(messages, config.maxMessages);
-  return { messages, fontScale: config.fontScale, compactMode: config.compactMode, showBadges: config.showBadges, showTimestamps: config.showTimestamps };
+  return { messages, ...layoutOptions(config), fontScale: config.fontScale, compactMode: config.compactMode, showBadges: config.showBadges, showTimestamps: config.showTimestamps };
 }
 
 module.exports = { pruneMessages, overlayPayload };

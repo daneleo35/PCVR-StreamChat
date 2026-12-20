@@ -9,6 +9,9 @@ const { settingsChanges, createSerialQueue } = require("../src/service-lifecycle
 const { createOAuthRenewal } = require("../src/oauth-renewal");
 const { writeConfig, decodeConfig } = require("../src/credential-store");
 const { pruneMessages } = require("../src/vr-rendering");
+const { layoutOptions, laneFor } = require("../src/renderer/chat-layout");
+const { donationMessage } = require("../src/support-events");
+const { createDemoChat } = require("../src/demo-chat");
 
 function deferred() {
   let resolve;
@@ -63,6 +66,25 @@ test("stopping Kick during room lookup prevents opening a socket", async () => {
   gate.resolve(123);
   await start;
   assert.equal(connections, 0);
+});
+
+test("Kick protocol errors are connection statuses, never viewer messages", async () => {
+  let socket;
+  const messages = [];
+  const statuses = [];
+  class Socket extends EventEmitter {
+    constructor() { super(); socket = this; }
+    send() {}
+    close() { this.emit("close"); }
+  }
+  const { createKickConnector } = connectors({ WebSocket: Socket, fetchKickChatroomId: async () => 123, parseJson: (value) => typeof value === "string" ? JSON.parse(value) : value, parseKickMessage: (data) => ({ author: "viewer", text: data.message }), message: (item) => messages.push(item), status: (...args) => statuses.push(args), KICK_RETRY_MS: 30000 });
+  const connector = createKickConnector("one");
+  await connector.start();
+  try {
+    socket.emit("message", JSON.stringify({ event: "pusher:error", data: { message: "App key not in this cluster" } }));
+    assert.equal(messages.length, 0);
+    assert.deepEqual(statuses.at(-1), ["Kick one", "error", "App key not in this cluster"]);
+  } finally { await connector.stop(); }
 });
 
 test("YouTube discards messages returned after connector shutdown", async () => {
@@ -152,4 +174,78 @@ test("VR chat prunes old messages and applies the message limit", () => {
   const messages = [0, now - 1000, now].map((time) => ({ timestamp: new Date(time).toISOString() }));
   assert.equal(pruneMessages(messages, 1, now), true);
   assert.deepEqual(messages, [{ timestamp: new Date(now).toISOString() }]);
+});
+
+test("chat and paid messages can be split independently", () => {
+  const regular = { platform: "twitch" };
+  const paid = { platform: "youtube", support: { kind: "Super Chat", amount: "$5" } };
+  for (const chatLayout of ["combined", "columns"]) {
+    for (const supportLayout of ["inline", "combined", "columns"]) {
+      const options = layoutOptions({ chatLayout, supportLayout, twitchChannels: ["one"], youtubeLiveIds: ["two"] });
+      assert.deepEqual(options.activePlatforms, ["twitch", "youtube"]);
+      assert.equal(laneFor(regular, options), `chat:${chatLayout === "columns" ? "twitch" : "all"}`);
+      const expected = supportLayout === "inline" ? `chat:${chatLayout === "columns" ? "youtube" : "all"}` : `support:${supportLayout === "columns" ? "youtube" : "all"}`;
+      assert.equal(laneFor(paid, options), expected);
+    }
+  }
+  assert.equal(settingsChanges({}, { supportLayout: "columns" }).appearance, true);
+  assert.equal(settingsChanges({}, { supportLayout: "columns" }).chat, false);
+});
+
+test("donations use structured paid metadata and are read-only", () => {
+  const event = donationMessage({ author: "Viewer", amount: "$5", message: "Hi", id: "123" });
+  assert.equal(event.platform, "other");
+  assert.equal(event.platformMessageId, "donation:123");
+  assert.equal(event.readOnly, true);
+  assert.equal(laneFor(event, layoutOptions({ supportLayout: "columns" })), "support:other");
+  assert.equal(donationMessage({ author: "Viewer", amount: "$5", platform: "kick" }).platform, "kick");
+  assert.throws(() => donationMessage({ author: "Viewer" }));
+});
+
+test("stacked and paged layouts preserve platform routing and bound donation height", () => {
+  for (const mode of ["rows", "pages"]) {
+    const options = layoutOptions({ chatLayout: mode, supportLayout: mode, supportHeight: 80 });
+    assert.equal(options.chatLayout, mode);
+    assert.equal(options.supportLayout, mode);
+    assert.equal(options.supportHeight, 50);
+    assert.equal(laneFor({ platform: "kick" }, options), "chat:kick");
+    assert.equal(laneFor({ platform: "youtube", support: { amount: "$5" } }, options), "support:youtube");
+  }
+  assert.equal(layoutOptions({ supportHeight: 1 }).supportHeight, 15);
+  assert.equal(settingsChanges({}, { supportHeight: 20 }).appearance, true);
+});
+
+test("Twitch cheer events carry the amount and ordinary chat stays regular", async () => {
+  let client;
+  const messages = [];
+  class Client extends EventEmitter {
+    constructor() { super(); client = this; }
+    async connect() {}
+    async disconnect() {}
+  }
+  const { createTwitchConnector } = connectors({ tmi: { Client }, refreshGlobalEmoteCaches: async () => {}, buildTwitchMessageParts: () => [], message: (item) => messages.push(item) });
+  const connector = createTwitchConnector(["one"]);
+  await connector.start();
+  client.emit("cheer", "#one", { username: "viewer", bits: "100" }, "Cheer100");
+  client.emit("message", "#one", { username: "viewer" }, "Hello", false);
+  assert.deepEqual(messages[0].support, { kind: "Bits", amount: "100 Bits" });
+  assert.equal(messages[1].support, undefined);
+  await connector.stop();
+});
+
+test("demo chat generates all three platforms and paid samples without network connections", () => {
+  const messages = [];
+  let clears = 0;
+  const demo = createDemoChat({ message: (item) => messages.push(item), onStop: () => clears++ });
+  demo.start();
+  try {
+    assert.equal(demo.active, true);
+    assert.deepEqual([...new Set(messages.map((item) => item.platform))], ["twitch", "youtube", "kick"]);
+    assert.equal(messages.filter((item) => item.support).length, 3);
+    assert.ok(messages.every((item) => item.demo && item.readOnly));
+    demo.start();
+    assert.equal(messages.length, 6);
+  } finally { demo.stop(); }
+  assert.equal(demo.active, false);
+  assert.equal(clears, 1);
 });

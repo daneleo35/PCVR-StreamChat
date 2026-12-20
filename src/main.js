@@ -2,6 +2,8 @@ const { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, globalShort
 const { settingsChanges, createSerialQueue } = require("./service-lifecycle");
 const { decodeConfig, writeConfig } = require("./credential-store");
 const { createOAuthRenewal } = require("./oauth-renewal");
+const { receiveDonation } = require("./support-events");
+const { createDemoChat } = require("./demo-chat");
 const { spawn } = require("child_process");
 const http = require("http");
 const crypto = require("crypto");
@@ -77,7 +79,7 @@ let openVrFramePath;
 let openVrFrameWriteInFlight = false;
 let openVrLastFrameBytes;
 let openVrTextureMode = false;
-let openVrCaptureBounds;
+let openVrInputDown = false;
 let openVrShutdownRequested = false;
 let openVrFrameDebounceTimer;
 let openVrFrameDirty = false;
@@ -102,7 +104,16 @@ const oauthWindows = new Map();
 const moderationWindows = new Map();
 const kickChannelCache = new Map();
 const chatOverlayMessages = [];
+const chatPages = { chat: "", support: "" };
+const demoChat = createDemoChat({ message, onStop: () => {
+  for (let i = chatOverlayMessages.length - 1; i >= 0; i--) {
+    if (chatOverlayMessages[i].demo) chatOverlayMessages.splice(i, 1);
+  }
+  emit("chat:demo-cleared", {});
+  scheduleOpenVrFrameWrite();
+} });
 const queueSettings = createSerialQueue();
+const queueServices = createSerialQueue();
 const { buildOAuthAuthorizeUrl, createPkcePair, exchangeOAuthCode, fetchOAuthProfile } = require("./oauth-client").createOAuthClient({ getOAuthRedirectUri, getOAuthScopes });
 const renewOAuth = createOAuthRenewal({ getAccount: getOAuthAccount, updateAccount: updateOAuthAccount, post: (...args) => axios.post(...args) });
 const { pruneMessages, overlayPayload } = require("./vr-rendering");
@@ -131,6 +142,9 @@ function getDefaultConfig() {
     alwaysOnTop: true,
     showBadges: true,
     showTimestamps: false,
+    chatLayout: "combined",
+    supportLayout: "inline",
+    supportHeight: 28,
     updates: {
       checkOnStartup: true
     },
@@ -202,6 +216,9 @@ function normalizeConfig(value) {
   next.alwaysOnTop = Boolean(next.alwaysOnTop);
   next.showBadges = Boolean(next.showBadges);
   next.showTimestamps = Boolean(next.showTimestamps);
+  next.chatLayout = ["columns", "rows", "pages"].includes(next.chatLayout) ? next.chatLayout : "combined";
+  next.supportLayout = ["combined", "columns", "rows", "pages"].includes(next.supportLayout) ? next.supportLayout : "inline";
+  next.supportHeight = clampNumber(next.supportHeight, 28, 15, 50);
   next.updates = normalizeUpdatesConfig(next.updates);
   next.youtubeUseCookies = value?.youtubeUseCookies !== false;
   next.youtubeAuthMode = ["oauth", "browser"].includes(String(next.youtubeAuthMode)) ? String(next.youtubeAuthMode) : defaults.youtubeAuthMode;
@@ -625,7 +642,7 @@ function toggleClickThrough() {
 async function restartConnectors() {
   for (const connector of activeConnectors) {
     try {
-      await connector.stop();
+      await withTimeout(connector.stop(), 3000, undefined);
     } catch (error) {
       console.warn("Failed to stop connector", error);
     }
@@ -709,6 +726,7 @@ async function restartOpenVrOverlay() {
     "--interval", String(vr.frameIntervalMs),
     "--grab", String(vr.worldGrabMode),
     "--locked", String(vr.worldLocked),
+    "--interactive", "true",
     "--texture", String(openVrTextureMode)
   ], {
     windowsHide: true,
@@ -716,7 +734,13 @@ async function restartOpenVrOverlay() {
   });
   debugLog(`OpenVR host pid=${openVrHost.pid || "none"}`);
 
-  openVrHost.stdout.on("data", (data) => handleOpenVrOutput(data.toString()));
+  let outputBuffer = "";
+  openVrHost.stdout.on("data", (data) => {
+    outputBuffer += data.toString();
+    const lines = outputBuffer.split(/\r?\n/);
+    outputBuffer = lines.pop();
+    if (lines.length) handleOpenVrOutput(lines.join("\n"));
+  });
   openVrHost.stderr.on("data", (data) => {
     const text = data.toString().trim();
     debugLog(`OpenVR stderr: ${text}`);
@@ -908,6 +932,7 @@ function openVrPresetForHost(value) {
 }
 
 async function stopOpenVrOverlay() {
+  openVrInputDown = false;
   openVrShutdownRequested = true;
   clearInterval(openVrFrameTimer);
   openVrFrameTimer = undefined;
@@ -1024,7 +1049,12 @@ async function syncChatOverlayWindow() {
     debugLog("Chat overlay helper not ready for sync yet");
     return;
   }
-  const payload = JSON.stringify(overlayPayload(chatOverlayMessages, config));
+  const pageChange = await win.webContents.executeJavaScript("window.takeChatPageChange()");
+  if (pageChange && ["chat", "support"].includes(pageChange.kind)) {
+    chatPages[pageChange.kind] = pageChange.key;
+    emit("chat:page-changed", chatPages);
+  }
+  const payload = JSON.stringify({ ...overlayPayload(chatOverlayMessages, config), pages: chatPages });
   await win.webContents.executeJavaScript(`window.updateChatOverlay(${payload})`);
   debugLog("Chat overlay helper messages synced");
 }
@@ -2202,44 +2232,20 @@ function parseJson(value) {
 }
 
 function handleOpenVrInput(json) {
-  if (!mainWindow || !openVrCaptureBounds) return;
+  if (!chatOverlayWindow || chatOverlayWindow.isDestroyed()) return;
 
   try {
     const input = JSON.parse(json);
-    const x = Math.round(openVrCaptureBounds.x + (clampNumber(input.x, 0, 0, 1000) / 1000) * openVrCaptureBounds.width);
-    const y = Math.round(openVrCaptureBounds.y + (clampNumber(input.y, 0, 0, 1000) / 1000) * openVrCaptureBounds.height);
-
-    if (input.type === "move") {
-      mainWindow.webContents.focus();
-      mainWindow.webContents.sendInputEvent({ type: "mouseMove", x, y, movementX: 0, movementY: 0 });
-      return;
-    }
-
-    if (input.type === "scroll") {
-      mainWindow.webContents.focus();
-      mainWindow.webContents.sendInputEvent({
-        type: "mouseWheel",
-        x,
-        y,
-        deltaX: Math.round(Number(input.deltaX) || 0),
-        deltaY: Math.round(Number(input.deltaY) || 0),
-        canScroll: true
-      });
-      return;
-    }
-
-    if (input.type === "down" || input.type === "up") {
-      mainWindow.focus();
-      mainWindow.webContents.focus();
-      mainWindow.webContents.sendInputEvent({ type: "mouseMove", x, y, movementX: 0, movementY: 0 });
-      mainWindow.webContents.sendInputEvent({
-        type: input.type === "down" ? "mouseDown" : "mouseUp",
-        x,
-        y,
-        button: "left",
-        clickCount: 1
-      });
-    }
+    const [width, height] = chatOverlayWindow.getContentSize();
+    const x = Math.min(width - 1, Math.round(clampNumber(input.x, 0, 0, 1000) / 1000 * width));
+    const y = Math.min(height - 1, Math.round((1 - clampNumber(input.y, 0, 0, 1000) / 1000) * height));
+    if (input.type === "move" && !openVrInputDown) return;
+    if (input.type === "down" || input.type === "up") openVrInputDown = input.type === "down";
+    if (!["down", "up", "move", "scroll"].includes(input.type)) return;
+    const event = { type: input.type, x, y, deltaY: Number(input.deltaY) || 0 };
+    chatOverlayWindow.webContents.executeJavaScript(`window.handleControllerInput(${JSON.stringify(event)})`)
+      .then(() => scheduleOpenVrFrameWrite(30))
+      .catch((error) => debugLog(`OpenVR input failed ${cleanError(error)}`));
   } catch (error) {
     debugLog(`OpenVR input parse failed ${cleanError(error)}`);
   }
@@ -2256,6 +2262,10 @@ async function restartAlertServer() {
   alertServerPort = config.alerts.browserSourcePort;
   alertServer = http.createServer((request, response) => {
     const url = new URL(request.url || "/", `http://${request.headers.host || "127.0.0.1"}`);
+    if (url.pathname === "/donations") {
+      receiveDonation(request, response, message).catch(() => response.destroy());
+      return;
+    }
     if (url.pathname !== "/" && url.pathname !== "/alerts") {
       response.writeHead(404);
       response.end("Not found");
@@ -2281,7 +2291,7 @@ async function restartAlertServer() {
 
 async function stopAlertServer() {
   for (const client of alertWss?.clients || []) {
-    client.close();
+    client.terminate();
   }
 
   await new Promise((resolve) => {
@@ -2291,6 +2301,7 @@ async function stopAlertServer() {
     }
 
     alertServer.close(() => resolve());
+    alertServer.closeAllConnections?.();
   });
 
   alertWss = undefined;
@@ -3648,6 +3659,17 @@ async function checkForAppUpdates({ manual = false } = {}) {
 }
 
 ipcMain.handle("config:get", () => publicConfig());
+ipcMain.handle("chat:page", (_event, kind, key) => {
+  if (["chat", "support"].includes(kind) && typeof key === "string" && new RegExp(`^${kind}:(twitch|youtube|kick|other|all)$`).test(key)) {
+    chatPages[kind] = key;
+    scheduleOpenVrFrameWrite();
+  }
+});
+ipcMain.handle("chat:demo", (_event, enabled) => {
+  if (enabled) demoChat.start();
+  else demoChat.stop();
+  return demoChat.active;
+});
 ipcMain.handle("app:version", () => app.getVersion());
 ipcMain.handle("status:get", () => [...statusCache.values()]);
 ipcMain.handle("updates:check", () => checkForAppUpdates({ manual: true }));
@@ -3679,20 +3701,27 @@ ipcMain.handle("config:save", (_event, value, reconnect) => queueSettings(async 
   mainWindow?.setOpacity(config.opacity);
   mainWindow?.setAlwaysOnTop(config.alwaysOnTop, "screen-saver");
   config.clickThrough = clickThrough;
-  if (changes.chat) await restartConnectors();
-  if (changes.alerts) {
-    await restartAlertServer().catch((error) => status("Alerts", "error", cleanError(error)));
-    if (!changes.vr) await restartAlertVrOverlay();
-  }
-  if (changes.vr) await restartOpenVrOverlay();
-  if (changes.control) {
-    disconnectObs();
-    disconnectControlProvider();
-    if (config.obs.autoConnect) await connectControlProvider().catch((error) => status(getControlProviderLabel(), "error", cleanError(error)));
-  }
   if (changes.appearance) {
     pruneMessages(chatOverlayMessages, config.maxMessages);
     scheduleOpenVrFrameWrite();
+  }
+  if (changes.chat || changes.alerts || changes.vr || changes.control) {
+    queueServices(async () => {
+      if (changes.chat) {
+        await restartConnectors();
+        scheduleOpenVrFrameWrite();
+      }
+      if (changes.alerts) {
+        await restartAlertServer().catch((error) => status("Alerts", "error", cleanError(error)));
+        if (!changes.vr) await restartAlertVrOverlay();
+      }
+      if (changes.vr) await restartOpenVrOverlay();
+      if (changes.control) {
+        disconnectObs();
+        disconnectControlProvider();
+        if (config.obs.autoConnect) await connectControlProvider().catch((error) => status(getControlProviderLabel(), "error", cleanError(error)));
+      }
+    }).catch((error) => status("Settings", "error", cleanError(error)));
   }
   return publicConfig();
 }));
@@ -3722,7 +3751,7 @@ ipcMain.handle("provider:set-scene", async (_event, sceneName) => setProviderSce
 ipcMain.handle("provider:toggle-audio", async (_event, inputName) => toggleProviderAudio(inputName));
 ipcMain.handle("moderation:action", async (_event, action, target) => runModerationAction(action, target));
 
-ipcMain.handle("openvr:toggle", () => queueSettings(async () => {
+ipcMain.handle("openvr:toggle", () => queueServices(async () => {
   config.openVrOverlay.enabled = !config.openVrOverlay.enabled;
   saveAndBroadcastConfig();
   mainWindow?.setOpacity(config.opacity);
@@ -3806,6 +3835,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", async () => {
+  demoChat.stop();
   clearInterval(oauthRenewalTimer);
   disconnectObs();
   globalShortcut.unregisterAll();

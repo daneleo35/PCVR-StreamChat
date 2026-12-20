@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PCVR StreamChat</title>
     <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./chat-layout.css" />
   </head>
   <body>
     <main class="overlay" id="overlay">
@@ -38,10 +39,6 @@
             <section class="messages" id="messages" aria-live="polite">
               <div class="empty-chat" id="emptyChat">Waiting for chat</div>
             </section>
-            <div class="chat-scroll-controls">
-              <button id="chatScrollUpButton" title="Scroll up">Up</button>
-              <button id="chatScrollDownButton" title="Scroll down">Down</button>
-            </div>
           </section>
 
           <section class="view" id="deckView" data-view="deck">
@@ -142,6 +139,18 @@
             <label><input id="showTimestamps" type="checkbox" /> Time</label>
             <label><input id="alwaysOnTop" type="checkbox" /> Topmost</label>
           </div>
+
+          <label>Chat layout
+            <select id="chatLayout"><option value="combined">Combined chat</option><option value="columns">Columns by platform</option><option value="rows">Stacked platform rows</option><option value="pages">Swipeable platform pages</option></select>
+          </label>
+          <label>Donations
+            <select id="supportLayout"><option value="inline">In regular chat</option><option value="combined">Combined Donations row</option><option value="columns">Platform columns</option><option value="rows">Stacked platform rows</option><option value="pages">Swipeable platform pages</option></select>
+          </label>
+          <label>Donations section height <input id="supportHeight" type="range" min="15" max="50" step="1" /></label>
+          <p class="hint">Use the arrows or swipe left/right in platform pages. The desktop selection is mirrored in SteamVR.</p>
+          <p class="hint">Separates Twitch Bits, YouTube Super Chats / Super Stickers and donations received through the local donation input. External alert boxes remain in the alerts overlay.</p>
+          <button class="secondary" id="demoChatButton" type="button">Start demo chat</button>
+          <p class="hint">Preview simulated chat and paid messages without going live. Demo messages are local and cannot be moderated.</p>
 
         </section>
 
@@ -403,6 +412,7 @@
       </section>
     </main>
 
+    <script src="./chat-layout.js"></script>
     <script src="./renderer.js"></script>
   </body>
 </html>

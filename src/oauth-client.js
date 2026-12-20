@@ -61,6 +61,7 @@ function createOAuthClient({ getOAuthRedirectUri, getOAuthScopes }) {
         : "https://id.kick.com/oauth/token";
 
     const response = await axios.post(url, body.toString(), {
+      timeout: 15000,
       headers: {
         "content-type": "application/x-www-form-urlencoded",
         "accept": "application/json"
@@ -72,6 +73,7 @@ function createOAuthClient({ getOAuthRedirectUri, getOAuthScopes }) {
   async function fetchOAuthProfile(platform, accessToken) {
     if (platform === "twitch") {
       const response = await axios.get("https://id.twitch.tv/oauth2/validate", {
+        timeout: 15000,
         headers: { Authorization: `OAuth ${accessToken}` }
       });
       return {
@@ -84,6 +86,7 @@ function createOAuthClient({ getOAuthRedirectUri, getOAuthScopes }) {
 
     if (platform === "youtube") {
       const response = await axios.get("https://www.googleapis.com/oauth2/v2/userinfo", {
+        timeout: 15000,
         headers: { Authorization: `Bearer ${accessToken}` }
       });
       return {
@@ -98,9 +101,11 @@ function createOAuthClient({ getOAuthRedirectUri, getOAuthScopes }) {
     if (platform === "kick") {
       const [userResponse, introspectResponse] = await Promise.all([
         axios.get("https://api.kick.com/public/v1/users", {
+          timeout: 15000,
           headers: { Authorization: `Bearer ${accessToken}` }
         }),
         axios.post("https://api.kick.com/public/v1/token/introspect", undefined, {
+          timeout: 15000,
           headers: { Authorization: `Bearer ${accessToken}` }
         })
       ]);

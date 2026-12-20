@@ -8,7 +8,7 @@ function settingsChanges(previous, next, reconnect = false) {
     vr: changed(previous, next, ["openVrOverlay"]),
     alerts: changed(previous, next, ["alerts"]),
     control: changed(previous, next, ["obs", "controlProvider"]),
-    appearance: changed(previous, next, ["fontScale", "compactMode", "showBadges", "showTimestamps", "maxMessages"])
+    appearance: changed(previous, next, ["fontScale", "compactMode", "showBadges", "showTimestamps", "maxMessages", "chatLayout", "supportLayout", "supportHeight"])
   };
 }
 

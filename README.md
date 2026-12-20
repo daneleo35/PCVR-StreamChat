@@ -40,6 +40,22 @@ Open settings to add your chat sources:
 - YouTube live URLs, video IDs, channel IDs, handles, or channel URLs.
 - Kick channel names, without `https://kick.com/`.
 
+Under `Settings > Sources`, choose combined chat, platform columns, stacked rows or swipeable platform pages. Donations can be displayed inline or in their own adjustable-height section with the same platform layouts. Use the page arrows or swipe horizontally to navigate. Twitch Bits and YouTube Super Chats / Super Stickers are classified automatically.
+
+Use `Start demo chat` in the same section to preview simulated platform chats and paid messages without an active stream. Stop the demo to remove its messages.
+
+### Chat layout previews
+
+| Swipeable platform pages | Platform columns |
+| --- | --- |
+| ![Swipeable chat with combined donations](assets/screenshots/platform-pages.png) | ![Three platform columns with combined donations](assets/screenshots/platform-columns.png) |
+
+![Independent chat and donation layout settings](assets/screenshots/layout-settings.png)
+
+Screenshots show simulated chat from demo mode. Column formatting has since been refined to make longer messages easier to read.
+
+External donation integrations can forward structured donation events to `POST http://127.0.0.1:39273/donations` (use your configured alerts port and enable alerts). Send JSON such as `{"author":"Viewer","amount":"£5.00","message":"Great stream!","platform":"twitch","id":"unique-event-id"}` with `Content-Type: application/json` from a local application. Omit `platform` for general donations. A Streamlabs Alert Box URL alone displays alerts and does not provide structured donation events to chat.
+
 For accounts and moderation, use the `Accounts` tab. OAuth/API is the main setup path, with browser fallback only where the app still needs it.
 
 The app can also check GitHub releases for updates from `Settings > Integrations`.

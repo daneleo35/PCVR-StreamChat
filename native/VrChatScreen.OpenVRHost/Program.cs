@@ -42,7 +42,13 @@ Require(createError, "CreateOverlay/FindOverlay");
 Require(overlay.SetOverlayWidthInMeters(handle, options.WidthMeters), "SetOverlayWidthInMeters");
 Require(overlay.SetOverlayAlpha(handle, options.Alpha), "SetOverlayAlpha");
 var interactiveWorld = false;
-Require(overlay.SetOverlayInputMethod(handle, VROverlayInputMethod.None), "SetOverlayInputMethod");
+Require(overlay.SetOverlayInputMethod(handle, options.Interactive ? VROverlayInputMethod.Mouse : VROverlayInputMethod.None), "SetOverlayInputMethod");
+if (options.Interactive)
+{
+    var mouseScale = new HmdVector2_t { v0 = 1000, v1 = 1000 };
+    Require(overlay.SetOverlayMouseScale(handle, ref mouseScale), "SetOverlayMouseScale");
+    overlay.SetOverlayFlag(handle, VROverlayFlags.SendVRScrollEvents, true);
+}
 overlay.SetOverlayFlag(handle, VROverlayFlags.VisibleInDashboard, true);
 
 var pose = Pose.FromOptions(options);
@@ -94,6 +100,8 @@ var lastWrite = DateTime.MinValue;
 var lastLength = -1L;
 var running = true;
 var interaction = OverlayInteraction.None;
+var lastPointerX = 500.0f;
+var lastPointerY = 500.0f;
 var textureRenderer = options.TextureMode ? D3D11OverlayTextureRenderer.TryCreate() : null;
 var textureReceiver = textureRenderer is not null ? TextureFrameReceiver.Start(Console.OpenStandardInput()) : null;
 if (textureRenderer is not null)
@@ -132,7 +140,7 @@ while (running)
         Console.Error.WriteLine($"Overlay visibility check failed: {error.Message}");
     }
 
-    if (HandleOverlayEvents(overlay, handle, interactiveWorld, ref pose, ref interaction))
+    if (HandleOverlayEvents(overlay, handle, interactiveWorld, ref pose, ref interaction, ref lastPointerX, ref lastPointerY))
     {
         transform = Matrix34.FromPose(pose);
         Require(overlay.SetOverlayTransformAbsolute(handle, ETrackingUniverseOrigin.TrackingUniverseStanding, ref transform), "SetOverlayTransformAbsoluteDrag");
@@ -232,7 +240,7 @@ static EVROverlayError TrySetOverlayFromFileWithRetry(CVROverlay overlay, ulong 
     return lastError;
 }
 
-static bool HandleOverlayEvents(CVROverlay overlay, ulong handle, bool interactiveWorld, ref Pose pose, ref OverlayInteraction interaction)
+static bool HandleOverlayEvents(CVROverlay overlay, ulong handle, bool interactiveWorld, ref Pose pose, ref OverlayInteraction interaction, ref float lastPointerX, ref float lastPointerY)
 {
     var changed = false;
     var vrEvent = new VREvent_t();
@@ -242,6 +250,11 @@ static bool HandleOverlayEvents(CVROverlay overlay, ulong handle, bool interacti
     {
         var eventType = (EVREventType)vrEvent.eventType;
         var mouse = vrEvent.data.mouse;
+        if (eventType == EVREventType.VREvent_MouseMove || eventType == EVREventType.VREvent_MouseButtonDown || eventType == EVREventType.VREvent_MouseButtonUp)
+        {
+            lastPointerX = mouse.x;
+            lastPointerY = mouse.y;
+        }
 
         switch (eventType)
         {
@@ -281,7 +294,7 @@ static bool HandleOverlayEvents(CVROverlay overlay, ulong handle, bool interacti
                 if (!interaction.Active)
                 {
                     var scroll = vrEvent.data.scroll;
-                    EmitScroll(mouse.x, mouse.y, scroll.xdelta, scroll.ydelta, scroll.repeatCount);
+                    EmitScroll(lastPointerX, lastPointerY, scroll.xdelta, scroll.ydelta, scroll.repeatCount);
                 }
                 break;
         }
@@ -329,7 +342,8 @@ internal sealed record HostOptions(
     int FrameIntervalMs,
     bool WorldGrabMode,
     bool WorldLocked,
-    bool TextureMode)
+    bool TextureMode,
+    bool Interactive)
 {
     public static HostOptions Parse(string[] args)
     {
@@ -365,7 +379,8 @@ internal sealed record HostOptions(
             Math.Clamp(GetInt(values, "interval", 250), 50, 2000),
             GetBool(values, "grab", false),
             GetBool(values, "locked", true),
-            GetBool(values, "texture", false));
+            GetBool(values, "texture", false),
+            GetBool(values, "interactive", false));
     }
 
     private static string Get(IReadOnlyDictionary<string, string> values, string key, string fallback)

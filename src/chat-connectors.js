@@ -18,7 +18,7 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
           channels
         });
 
-        client.on("message", (channel, userstate, text, self) => {
+        const onMessage = (channel, userstate, text, self) => {
           if (self || !shouldRun) return;
           message({
             platform: "twitch",
@@ -29,9 +29,12 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
             platformAuthorId: userstate["user-id"] || "",
             parts: buildTwitchMessageParts(text, userstate.emotes),
             color: userstate.color || "#a970ff",
+            support: Number(userstate.bits) > 0 ? { kind: "Bits", amount: `${userstate.bits} Bits` } : undefined,
             badges: Object.keys(userstate.badges || {})
           });
-        });
+        };
+        client.on("message", onMessage);
+        client.on("cheer", onMessage);
 
         client.on("connected", () => {
           if (shouldRun) status("Twitch", "connected", channels.join(", "));
@@ -160,6 +163,9 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
 
       status(sourceLabel, "connected", `${currentOptions.liveId}: ${items.length} new`);
       for (const item of items) {
+        const sticker = item.superchat?.sticker;
+        const parts = buildYouTubeMessageParts(item.message);
+        if (sticker?.url) parts.push({ type: "emote", platform: "youtube", name: sticker.alt || "Super Sticker", url: sticker.url });
         message({
           platform: "youtube",
           channel: currentOptions.liveId,
@@ -170,8 +176,9 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
           moderationContext: {
             liveId: currentOptions.liveId
           },
-          parts: buildYouTubeMessageParts(item.message),
+          parts,
           color: item.superchat?.color || "#ff3d3d",
+          support: item.superchat ? { kind: item.superchat.sticker ? "Super Sticker" : "Super Chat", amount: item.superchat.amount || "" } : undefined,
           badges: getYouTubeBadges(item)
         });
       }
@@ -199,6 +206,8 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
 
         if (!shouldRun) return;
         status(`Kick ${slug}`, "connecting", `${slug} (${roomId})`);
+        const room = `chatrooms.${roomId}.v2`;
+        let protocolError = false;
 
         socket = new WebSocket(`wss://ws-us2.pusher.com/app/${KICK_PUSHER_KEY}?protocol=7&client=js&version=8.4.0&flash=false`);
 
@@ -206,7 +215,7 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
           if (!shouldRun) return;
           socket.send(JSON.stringify({
             event: "pusher:subscribe",
-            data: { auth: "", channel: `chatrooms.${roomId}.v2` }
+            data: { auth: "", channel: room }
           }));
         });
 
@@ -216,7 +225,17 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
           if (!event) return;
 
           if (event.event === "pusher:connection_established") {
+            return;
+          }
+          if (event.event === "pusher_internal:subscription_succeeded" && event.channel === room) {
             status(`Kick ${slug}`, "connected", slug);
+            return;
+          }
+          if (event.event === "pusher:error" || event.event === "pusher:subscription_error") {
+            protocolError = true;
+            const detail = parseJson(event.data);
+            status(`Kick ${slug}`, "error", detail?.message || "Kick chat subscription failed");
+            socket.close();
             return;
           }
           if (event.event === "pusher:ping") {
@@ -224,6 +243,7 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
             return;
           }
 
+          if (event.channel !== room || !["App\\Events\\ChatMessageEvent", "ChatMessageEvent"].includes(event.event)) return;
           const data = parseJson(event.data);
           const body = parseKickMessage(data);
           if (!body) return;
@@ -246,9 +266,9 @@ function createConnectors({ tmi, WebSocket, status, message, debugLog, cleanErro
 
         socket.on("close", () => {
           if (!shouldRun) return;
-          status(`Kick ${slug}`, "disconnected", slug);
+          if (!protocolError) status(`Kick ${slug}`, "disconnected", slug);
           if (shouldRun) {
-            reconnectTimer = setTimeout(() => this.start().catch((error) => status("Kick", "error", cleanError(error))), 5000);
+            reconnectTimer = setTimeout(() => this.start().catch((error) => status("Kick", "error", cleanError(error))), protocolError ? KICK_RETRY_MS : 5000);
           }
         });
 

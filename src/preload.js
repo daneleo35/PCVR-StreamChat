@@ -2,6 +2,10 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("vrChat", {
   getConfig: () => ipcRenderer.invoke("config:get"),
+  setChatPage: (kind, key) => ipcRenderer.invoke("chat:page", kind, key),
+  onChatPageChanged: (callback) => ipcRenderer.on("chat:page-changed", (_event, value) => callback(value)),
+  setDemoChat: (enabled) => ipcRenderer.invoke("chat:demo", enabled),
+  onDemoCleared: (callback) => ipcRenderer.on("chat:demo-cleared", () => callback()),
   getAppVersion: () => ipcRenderer.invoke("app:version"),
   getStatuses: () => ipcRenderer.invoke("status:get"),
   saveConfig: (config, reconnect = false) => ipcRenderer.invoke("config:save", config, reconnect),

@@ -1,8 +1,10 @@
 const messages = document.getElementById("messages");
+let messageOrder = 0;
 const statusStrip = document.getElementById("statusStrip");
 const settingsPanel = document.getElementById("settingsPanel");
 const overlay = document.getElementById("overlay");
 const emptyChat = document.getElementById("emptyChat");
+const chatLanes = window.chatLayout.createLayout(messages, emptyChat, (kind, key) => window.vrChat.setChatPage(kind, key));
 const captureSurface = document.getElementById("captureSurface");
 const messageActions = document.getElementById("messageActions");
 const messageActionsTitle = document.getElementById("messageActionsTitle");
@@ -29,6 +31,9 @@ const fields = {
   opacity: document.getElementById("opacity"),
   fontScale: document.getElementById("fontScale"),
   compactMode: document.getElementById("compactMode"),
+  chatLayout: document.getElementById("chatLayout"),
+  supportLayout: document.getElementById("supportLayout"),
+  supportHeight: document.getElementById("supportHeight"),
   showBadges: document.getElementById("showBadges"),
   showTimestamps: document.getElementById("showTimestamps"),
   alwaysOnTop: document.getElementById("alwaysOnTop"),
@@ -81,7 +86,7 @@ const platformNames = {
 
 let config;
 let autoSaveTimer;
-let saveInFlight = false;
+let saveInFlight;
 let selectedModerationTarget;
 let selectedModerationElement;
 const statuses = new Map();
@@ -98,6 +103,11 @@ async function init() {
   overlay.classList.remove("vr-capture");
   enhanceSelectControls();
   window.vrChat.onMessage(addMessage);
+  window.vrChat.onChatPageChanged((pages) => chatLanes.setPages(pages));
+  window.vrChat.onDemoCleared(() => {
+    for (const node of messages.querySelectorAll("[data-demo='true']:not([data-mirror])")) chatLanes.remove(node);
+    chatLanes.syncLanes();
+  });
   window.vrChat.onAlert(showAlertPreview);
   window.vrChat.onStatus(updateStatus);
   window.vrChat.onChatStatusesReset(() => {
@@ -105,7 +115,7 @@ async function init() {
     renderStatuses();
   });
   window.vrChat.onReset(() => {
-    messages.replaceChildren();
+    chatLanes.clear();
     emptyChat.hidden = false;
     closeMessageActions();
     selectedModerationTarget = undefined;
@@ -158,6 +168,13 @@ async function init() {
   });
 
   document.getElementById("settingsButton").addEventListener("click", () => settingsPanel.classList.toggle("open"));
+  const demoButton = document.getElementById("demoChatButton");
+  let demoActive = false;
+  demoButton.addEventListener("click", async () => {
+    demoActive = await window.vrChat.setDemoChat(!demoActive);
+    demoButton.textContent = demoActive ? "Stop demo chat" : "Start demo chat";
+    if (demoActive) settingsPanel.classList.remove("open");
+  });
   document.getElementById("hideSettingsButton").addEventListener("click", () => settingsPanel.classList.remove("open"));
   document.getElementById("minimizeButton").addEventListener("click", () => window.vrChat.minimize());
   document.getElementById("closeButton").addEventListener("click", () => window.vrChat.close());
@@ -165,14 +182,6 @@ async function init() {
     config.clickThrough = await window.vrChat.toggleClickThrough();
   });
   document.getElementById("saveButton").addEventListener("click", () => save({ closePanel: false, label: "Reconnecting", rehydrate: true, reconnect: true }));
-  document.getElementById("chatScrollUpButton").addEventListener("click", () => {
-    closeMessageActions();
-    messages.scrollBy({ top: -Math.max(120, messages.clientHeight * 0.65), behavior: "smooth" });
-  });
-  document.getElementById("chatScrollDownButton").addEventListener("click", () => {
-    closeMessageActions();
-    messages.scrollBy({ top: Math.max(120, messages.clientHeight * 0.65), behavior: "smooth" });
-  });
   document.getElementById("checkForUpdatesButton").addEventListener("click", () => runSuiteAction(() => window.vrChat.checkForUpdates()));
   fields.alertMode.addEventListener("change", refreshAlertModeUi);
   document.getElementById("refreshProviderStateButton").addEventListener("click", () => runSuiteAction(() => refreshProviderState()));
@@ -198,7 +207,7 @@ async function init() {
   });
   document.querySelectorAll("[data-oauth-login]").forEach((button) => {
     button.addEventListener("click", () => runSuiteAction(async () => {
-      await save({ closePanel: false, label: "Saving", rehydrate: true });
+      if (!await save({ closePanel: false, label: "Saving", rehydrate: true })) return;
       await window.vrChat.startOAuthLogin(button.dataset.oauthLogin);
       config = await window.vrChat.getConfig();
       hydrateForm(config);
@@ -272,6 +281,9 @@ function hydrateForm(value) {
   fields.opacity.value = value.opacity;
   fields.fontScale.value = value.fontScale;
   fields.compactMode.checked = value.compactMode;
+  fields.chatLayout.value = value.chatLayout || "combined";
+  fields.supportLayout.value = value.supportLayout || "inline";
+  fields.supportHeight.value = value.supportHeight ?? 28;
   fields.showBadges.checked = value.showBadges;
   fields.showTimestamps.checked = value.showTimestamps;
   fields.alwaysOnTop.checked = value.alwaysOnTop;
@@ -334,6 +346,9 @@ function readForm() {
     opacity: Number(fields.opacity.value),
     fontScale: Number(fields.fontScale.value),
     compactMode: fields.compactMode.checked,
+    chatLayout: fields.chatLayout.value,
+    supportLayout: fields.supportLayout.value,
+    supportHeight: Number(fields.supportHeight.value),
     showBadges: fields.showBadges.checked,
     showTimestamps: fields.showTimestamps.checked,
     alwaysOnTop: fields.alwaysOnTop.checked,
@@ -408,40 +423,59 @@ function readForm() {
 
 function scheduleAutoSave(delay = 700) {
   clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => save({ closePanel: false, label: "Auto-saving", rehydrate: false }), delay);
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = undefined;
+    save({ closePanel: false, label: "Auto-saving", rehydrate: false });
+  }, delay);
 }
 
 async function save({ closePanel = false, label = "Saving", rehydrate = false, reconnect = false } = {}) {
   if (saveInFlight) {
-    scheduleAutoSave(350);
-    return;
+    await saveInFlight.catch(() => {});
+    return save({ closePanel, label, rehydrate, reconnect });
   }
 
-  saveInFlight = true;
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = undefined;
   const saveButton = document.getElementById("saveButton");
   saveButton.textContent = label;
+  const previous = config;
+  const submitted = readForm();
+  let saved = false;
+  saveInFlight = window.vrChat.saveConfig(submitted, reconnect);
 
   try {
-    config = await window.vrChat.saveConfig(readForm(), reconnect);
+    const result = await saveInFlight;
+    const unchanged = JSON.stringify(readForm()) === JSON.stringify(submitted);
+    config = result;
     applyConfig(config);
-    if (rehydrate) {
+    if (rehydrate && !autoSaveTimer && unchanged) {
       hydrateForm(config);
     }
-    await refreshYouTubeCookieStatus();
-    await refreshAlertUrl();
     refreshControlProviderHint();
-    await refreshAccountStatuses();
-    await refreshOAuthStatuses();
-    await refreshProviderState();
+    if (JSON.stringify(previous.alerts) !== JSON.stringify(config.alerts) || previous.controlProvider !== config.controlProvider) {
+      refreshAlertUrl().catch(console.error);
+    }
+    if (reconnect || JSON.stringify(previous.oauth) !== JSON.stringify(config.oauth)) {
+      refreshOAuthStatuses().catch(console.error);
+    }
+    if (reconnect || previous.controlProvider !== config.controlProvider || JSON.stringify(previous.obs) !== JSON.stringify(config.obs)) {
+      refreshProviderState().catch(console.error);
+    }
+    saved = true;
     if (closePanel) {
       settingsPanel.classList.remove("open");
     }
   } catch (error) {
     console.error(error);
+    saveButton.title = error?.message || String(error);
+    updateStatus({ source: "Settings", state: "error", detail: saveButton.title });
   } finally {
-    saveButton.textContent = "Reconnect now";
-    saveInFlight = false;
+    saveButton.textContent = saved ? "Reconnect now" : "Save failed - retry";
+    if (saved) saveButton.title = "";
+    saveInFlight = undefined;
   }
+  return saved;
 }
 
 function setSuiteMode(mode, { saveMode = false } = {}) {
@@ -806,7 +840,8 @@ function splitList(value) {
 }
 
 function applyConfig(value) {
-  while (messages.querySelectorAll(".message").length > value.maxMessages) messages.querySelector(".message")?.remove();
+  chatLanes.arrange(value);
+  chatLanes.trim(value.maxMessages);
   overlay.style.setProperty("--overlay-opacity", value.opacity);
   overlay.style.setProperty("--font-scale", value.fontScale);
   document.body.classList.toggle("compact", value.compactMode);
@@ -862,11 +897,15 @@ async function toggleOpenVrFromStatus(event) {
 }
 
 function addMessage(item) {
-  const shouldAutoScroll = shouldStickToBottom();
+  if (!config) return;
   const element = document.createElement("article");
   element.className = `message ${item.platform}`;
+  element.dataset.order = String(++messageOrder);
+  element.dataset.platform = item.platform;
+  element.dataset.support = String(Boolean(item.support));
+  element.dataset.demo = String(Boolean(item.demo));
   element.dataset.createdAt = String(Date.now());
-  if (item.platform !== "system") {
+  if (item.platform !== "system" && !item.readOnly) {
     element.tabIndex = 0;
     element.addEventListener("click", () => selectMessageForModeration(item, element));
   }
@@ -876,11 +915,11 @@ function addMessage(item) {
 
   const platform = document.createElement("span");
   platform.className = "platform";
-  platform.textContent = platformNames[item.platform] || item.platform;
+  platform.textContent = platformNames[item.platform] || window.chatLayout.platformLabel(item.platform);
 
   const author = document.createElement("span");
   author.className = "author";
-  author.textContent = item.author;
+  author.textContent = item.demo ? `[Demo] ${item.author.replace(/^Demo/, "")}` : item.author;
   if (item.color) author.style.setProperty("--author-color", item.color);
 
   const channel = document.createElement("span");
@@ -908,19 +947,21 @@ function addMessage(item) {
   const row = document.createElement("div");
   row.className = "message-row";
   row.append(meta, text, badges);
+  if (item.support) {
+    const amount = document.createElement("span");
+    amount.className = "chat-support-amount";
+    amount.textContent = [item.support.kind, item.support.amount].filter(Boolean).join(" · ");
+    meta.append(amount);
+  }
   element.append(row);
-  messages.append(element);
+  chatLanes.prepareMessage(element);
+  chatLanes.append(element);
   emptyChat.hidden = true;
   scheduleMessageExpiry(element);
 
-  while (messages.querySelectorAll(".message").length > config.maxMessages) {
-    messages.querySelector(".message")?.remove();
-  }
+  chatLanes.trim(config.maxMessages);
 
   pruneExpiredMessages();
-  if (shouldAutoScroll) {
-    scrollMessagesToBottom();
-  }
 }
 
 function selectMessageForModeration(item, element) {
@@ -985,12 +1026,10 @@ function removeSelectedModeratedMessage() {
     return;
   }
 
-  selectedModerationElement.remove();
+  chatLanes.remove(selectedModerationElement);
   selectedModerationElement = undefined;
   selectedModerationTarget = undefined;
-  if (!messages.querySelector(".message")) {
-    emptyChat.hidden = false;
-  }
+  updateEmptyChatState();
 }
 
 function showAlertPreview(value) {
@@ -1011,14 +1050,9 @@ function showAlertPreview(value) {
   pulseVrAlertLayer(Number(value.durationMs) || 3000);
 }
 
-function shouldStickToBottom() {
-  const distanceFromBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight;
-  return distanceFromBottom < 48;
-}
-
 function scrollMessagesToBottom() {
   requestAnimationFrame(() => {
-    messages.scrollTop = messages.scrollHeight;
+    chatLanes.scrollAll();
   });
 }
 
@@ -1032,24 +1066,24 @@ function scheduleMessageExpiry(element) {
   const delay = Math.max(0, createdAt + MESSAGE_LIFETIME_MS - Date.now());
   setTimeout(() => {
     if (!element.isConnected) return;
-    element.remove();
+    chatLanes.remove(element);
     updateEmptyChatState();
   }, delay + 250);
 }
 
 function pruneExpiredMessages() {
   const cutoff = Date.now() - MESSAGE_LIFETIME_MS;
-  for (const element of messages.querySelectorAll(".message")) {
+  for (const element of messages.querySelectorAll(".message:not([data-mirror])")) {
     const createdAt = Number(element.dataset.createdAt) || 0;
     if (createdAt && createdAt <= cutoff) {
-      element.remove();
+      chatLanes.remove(element);
     }
   }
   updateEmptyChatState();
 }
 
 function updateEmptyChatState() {
-  emptyChat.hidden = Boolean(messages.querySelector(".message"));
+  chatLanes.syncLanes();
 }
 
 function renderMessageParts(target, parts, fallbackText) {
@@ -1070,14 +1104,13 @@ function renderMessageParts(target, parts, fallbackText) {
       const urls = [part.url, ...(Array.isArray(part.fallbackUrls) ? part.fallbackUrls : [])].filter(isSafeImageUrl);
       let index = 0;
       image.src = urls[index];
-      image.addEventListener("load", scrollMessagesToBottom);
+      image.addEventListener("load", () => chatLanes.followImage(image));
       image.addEventListener("error", () => {
         index += 1;
         if (urls[index]) {
           image.src = urls[index];
         } else {
           image.replaceWith(document.createTextNode(part.name || ""));
-          scrollMessagesToBottom();
         }
       });
       target.append(image);
@@ -1184,7 +1217,7 @@ function renderStatuses() {
 
 function buildStatusSummary() {
   return [
-    ...["Twitch", "YouTube", "Kick"]
+    ...["Twitch", "YouTube", "Kick", "Settings"]
     .map((platform) => summarizePlatformStatus(platform))
     .filter(Boolean),
     summarizeProviderStatus(),
