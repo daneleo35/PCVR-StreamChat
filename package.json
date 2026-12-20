@@ -13,7 +13,7 @@
     "build:openvr": "node scripts/build-openvr-host.js",
     "start": "electron .",
     "dev": "electron . --dev",
-    "package": "npm run build:openvr && electron-packager . \"VR Chat Screen\" --platform=win32 --arch=x64 --out=dist --overwrite --no-asar --icon=assets/icon.ico --ignore=\"^/dist($|/)\" --ignore=\"^/VR Screen($|/)\" --ignore=\"^/installer($|/)\" --ignore=\"^/\\.tmp-openvr($|/)\" --ignore=\"^/\\.git($|/)\" --ignore=\"^/native/VrChatScreen\\.OpenVRHost/(bin|obj)($|/)\" --ignore=\"^/%APPDATA%($|/)\" --ignore=\"^/tests($|/)\" --ignore=\"\\.tgz$\"",
+    "package": "npm run build:openvr && electron-packager . \"VR Chat Screen\" --platform=win32 --arch=x64 --out=dist --overwrite --no-asar --icon=assets/icon.ico --ignore=\"^/dist($|/)\" --ignore=\"^/VR Screen($|/)\" --ignore=\"^/installer($|/)\" --ignore=\"^/\\.tmp-openvr($|/)\" --ignore=\"^/\\.git($|/)\" --ignore=\"^/native/VrChatScreen\\.OpenVRHost/(bin|obj)($|/)\" --ignore=\"^/\\x25APPDATA\\x25($|/)\" --ignore=\"^/tests($|/)\" --ignore=\"\\.tgz$\"",
     "installer": "npm run package && node scripts/create-installer.js"
   },
   "keywords": [
